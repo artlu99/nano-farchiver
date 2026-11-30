@@ -44,7 +44,11 @@ beforeAll(async () => {
 	// index.test.ts installed the MemoryStore; stand-alone, install one
 	if (!(getStore(env) instanceof MemoryStore)) setStore(new MemoryStore());
 	await putJSON(getStore(env), `out/decent-artlu/${GATED}`, SECRET);
-	await putJSON(getStore(env), `out/alice/${PLAIN}`, "just a normal archived cast");
+	await putJSON(
+		getStore(env),
+		`out/alice/${PLAIN}`,
+		"just a normal archived cast",
+	);
 
 	globalThis.fetch = (async () => {
 		facilitatorCalls += 1;
@@ -96,9 +100,17 @@ describe("x402 gate lifecycle", () => {
 		let payStatus = 0;
 		let payBody = "";
 		await quiet(async () => {
-			const a = await app.request(`/browse/decent-artlu/${GATED}`, undefined, env);
+			const a = await app.request(
+				`/browse/decent-artlu/${GATED}`,
+				undefined,
+				env,
+			);
 			preview = await a.text();
-			const b = await app.request(`/browse/decent-artlu/${GATED}?pay=1`, undefined, env);
+			const b = await app.request(
+				`/browse/decent-artlu/${GATED}?pay=1`,
+				undefined,
+				env,
+			);
 			payStatus = b.status;
 			payBody = await b.text();
 		});

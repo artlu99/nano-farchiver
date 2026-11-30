@@ -27,7 +27,11 @@ One S3-compatible bucket (`nano-farchiver`) is the contract between three pieces
 - **Archiver worker** (`archiver/`) — the pipeline sliced into a bounded tick behind a
   bucket lock: `POST /runs`, the marker endpoint `POST /runs/request`, live progress at
   `GET /runs/status`. No Workers cron trigger — execution stays on the server
-  cron/poller.
+  cron/poller, and `POST /runs` runs a tick only with the Worker var `ENABLE_TICKS=1`
+  (otherwise 501): on Workers Free a tick is cut off at the CPU limit, and the lock it
+  had taken would refuse the poller until it expires. **Redeploy it (`bun run
+  archiver:deploy`) together with any change to the lock** — until then the deployed
+  worker still speaks the old lock protocol against the same `meta/lock`.
 
 `backups/` is git-tracked — this repo is the archive's offsite copy. `MIGRATION.md` has
 the full architecture; `PLAN.md` has the purge design + hard invariants.
@@ -51,12 +55,12 @@ Everything runs through `package.json` scripts:
 | Script | What it does |
 |---|---|
 | `bun run doIt` | One full archiver run: fetch → tag → heal → render → bucket (needs `S3_*`). Under the run lock: exit 75 and nothing done while another run holds it |
-| `bun run backup:all` | Raw backup + gate of all live casts (no deletes) |
+| `bun run backup:all` | Raw backup + gate of all live casts (no deletes); exit 1 on failures |
 | `bun run backup:verify [--sample N]` | Re-run the cryptographic gate on manifest backups; exit 1 on failures |
 | `bun run backup:checkpoint` | Offsite sync (git push / rsync) + `CHECKPOINT.json` |
-| `bun run purge:run` | Purge loop — **dry-run is the default**: lists candidates + gate results, deletes nothing. Under the run lock: exit 75 while another run holds it |
-| `bun run purge:run --live [N]` | Live deletes, up to N (or `PURGE_MAX_BATCH`); auto-checkpoints first; needs `FARCASTER_SIGNER_PRIVATE_KEY` |
-| `bun run import:s3` | Backfill the bucket from the legacy local SQLite archive (`db/queue.db3`, read-only) |
+| `bun run purge:run` | Purge loop — **dry-run is the default**: lists candidates + gate results, deletes nothing. Under the run lock: exit 75 while another run holds it. Exit 1 when a candidate failed its gate or its submit |
+| `bun run purge:run --live [N]` | Live deletes: backs up + gates the batch, then auto-checkpoints, then deletes — oldest first, up to N (or `PURGE_MAX_BATCH`); needs `FARCASTER_SIGNER_PRIVATE_KEY` |
+| `bun run import:s3` | One-time migration: backfill the bucket from the legacy local SQLite archive (`db/queue.db3`, read-only). Takes **no** lock and overwrites `meta/index.json` — never against a live bucket |
 | `bun run import:s3 --dry-run` | Full import pipeline against MemoryStore — no network |
 | `bun run import:s3 --only=casts,index` | Subset import (`casts`, `users`, `deleted`, `settings`, …) |
 | `bun run verify:s3` | Verification-only pass against the bucket |
@@ -65,7 +69,7 @@ Everything runs through `package.json` scripts:
 | `bun run web:dev` | `wrangler dev` for the web worker |
 | `bun run web:deploy` | Deploy the web worker |
 | `bun run archiver:deploy` | Deploy the archiver worker (`bun:sqlite` aliased to a build stub) |
-| `bun run test` | Hermetic test suite (26 files). Plain `bun test` (no args) ALSO runs a live-API integration test — prefer the script |
+| `bun run test` | Hermetic test suite (28 files). Plain `bun test` (no args) ALSO runs a live-API integration test — prefer the script |
 
 Production wiring (server crontab):
 
@@ -82,9 +86,10 @@ Production wiring (server crontab):
 ```
 
 Manual `bun run doIt` and `purge:run` take that bucket lock themselves, so they need
-no `flock`: while another run holds it they do nothing and exit **75**. The lock is
-renewed for a run of any length; a run whose holder crashed is taken over after 30
-minutes, and both kinds of run show on the landing page.
+no `flock`: while another run holds it they do nothing and exit **75**. The lock is a
+five-minute lease, renewed for a run of any length; a run whose holder crashed — or was
+killed without its cleanup — is taken over once the lease runs out, and both kinds of
+run show on the landing page.
 Dated run logs land in `logs/`; the cron lines append to `logs/set-run-request.log`
 (hourly) and `logs/poll-requests.log` (per actual run) — all `*.log` are pruned at
 14 days. The `mkdir -p` in each line self-heals the directory a fresh checkout won't
@@ -108,8 +113,11 @@ scripts/poll-run-request.ts` (reads + consumes the marker, runs one tick).
 
 ```bash
 bun check                          # typecheck (Bun's native checker)
-bunx biome check src web scripts   # lint + format — scope it: a repo-wide check
-                                   # fails on verbatim backups/*.json payloads
+bunx @biomejs/biome@2.4.13 check src web scripts archiver   # lint + format
+                                   # — scope it: a repo-wide check fails on
+                                   # verbatim backups/*.json payloads. Name the
+                                   # package: plain `bunx biome` runs an unrelated
+                                   # npm package and checks nothing
 bun run test                       # hermetic tests
 ```
 
@@ -143,9 +151,12 @@ than the public age policy (fid-scoped settings row > global row > `PURGE_MIN_AG
 env > 7 days, read from the same settings objects `GET /api/policy` serves), and backed
 up on disk with a passing cryptographic gate. A run's order is fixed: candidates →
 preflight → **back up + gate the batch** → signer doctor + auto-checkpoint (which
-therefore covers every backup the run creates) → resume rules → deletes. A delete left
-pending by a crashed run (tombstone written, cast still live) is re-submitted through
-the same gate / policy / like checks as a fresh one, and only after the preconditions.
+therefore covers every backup the run creates) → resume rules → deletes. The batch is
+the oldest eligible casts first, and every step fails closed: an unreachable signer
+registry fails the gate, and a listed cast that is missing from the archive and that
+neither source can place is left alone. A delete left pending by a crashed run
+(tombstone written, cast still live) is re-submitted through the same gate / policy /
+like checks as a fresh one, and only after the preconditions.
 A cast is recorded as gone upstream only when two independent sources agree.
 Dry-run (the default) writes no tombstones and releases none. Tombstones are
 written before submit; interrupted runs resolve via resume rules on the next run, and
@@ -165,10 +176,20 @@ Knobs: `PURGE_MIN_AGE_DAYS`, `PURGE_MAX_BATCH` (50), `PURGE_DELAY_MS` (1000),
 - There is no cache to clear: `casts/*`, `out/*`, and `meta/index.json` are
   content-addressed/idempotent, and a fresh run re-tags + re-renders (skip-if-rendered
   makes that cheap). There are no delete paths for archived objects.
-- Stuck "running" badge on the landing page: a run whose progress has been silent
-  for 10 minutes is shown as **stale**; the run lock (`meta/lock`, taken by every
-  writer — the poller, the archiver worker, `doIt`, `purge:run`) frees a crashed run
-  after 30 minutes.
+- Stuck "running" badge on the landing page: a run that still holds the lock but
+  whose progress has been silent for 10 minutes is shown as **stale**; the run lock
+  (`meta/lock`, taken by every writer — the poller, the archiver worker, `doIt`,
+  `purge:run`) is a five-minute lease, so a crashed run frees it within 5 minutes.
+- A cast missing from the timeline that Farcaster still shows: a by-hash lookup that
+  merely omits a cast records it as `not found upstream`. For your own casts that
+  heals itself — a tick or `doIt` releases such a tombstone whenever its feed walk
+  returns the cast (a deep walk covers the whole feed; a steady-state walk the first
+  page) — and self-heal never rebuilds a cast on a tombstone the same run wrote.
+  For other authors' casts the tombstone stays, as before.
+- Feed crawl cut short during a catch-up (a later page failing, or answering 200
+  without a casts array): remembered in `settings/feed_walk_<feed>:<fid>.json`; while
+  it says `truncated` the next run walks the whole feed instead of stopping at the
+  first archived page.
 
 ## Development
 

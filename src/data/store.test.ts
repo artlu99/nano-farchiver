@@ -338,7 +338,9 @@ describe("deferred commits (store backend)", () => {
 
 		const idx = (await loadIndex(store))?.index;
 		expect(idx?.casts[cast.hash]).toBeDefined(); // our mutation landed…
-		expect(idx?.deleted[cast.hash]?.[0]).toBe("self-purge (not liked by owner)"); // …and theirs survived
+		expect(idx?.deleted[cast.hash]?.[0]).toBe(
+			"self-purge (not liked by owner)",
+		); // …and theirs survived
 		expect(await ctx.data.isDeleted(cast.hash)).toBe(true); // in-run cache agrees
 	});
 
@@ -447,10 +449,38 @@ describe("index writes fail closed (store backend)", () => {
 
 	test("re-tombstoning keeps the first reason (INSERT OR IGNORE, like the SQLite twin)", async () => {
 		const hash = makeHash();
-		await markCastsDeleted([hash], "self-purge (not liked by owner)", 1000, ctx);
+		await markCastsDeleted(
+			[hash],
+			"self-purge (not liked by owner)",
+			1000,
+			ctx,
+		);
 		await markCastsDeleted([hash], "not found upstream", 2000, ctx);
 		const idx = (await loadIndex(store))?.index;
 		// the purge ledger must keep WHY a cast left
-		expect(idx?.deleted[hash]).toEqual(["self-purge (not liked by owner)", 1000]);
+		expect(idx?.deleted[hash]).toEqual([
+			"self-purge (not liked by owner)",
+			1000,
+		]);
+	});
+});
+
+describe("replaceCast (store backend)", () => {
+	test("overwrites the object and the index entry, and keeps the reply count", async () => {
+		const parent = makeCast({ text: "the minimal copy" });
+		const reply = makeReply(parent);
+		await ctx.data.tagCasts([parent, reply]);
+		const fid = parent.author.fid;
+		expect(await ctx.data.countReplies(fid, parent.hash)).toBe(1);
+
+		await ctx.data.replaceCast({ ...parent, text: "the real cast" });
+		const archived = JSON.parse(
+			(await ctx.data.getCastData(parent.hash)) ?? "{}",
+		) as Cast;
+		expect(archived.text).toBe("the real cast");
+		expect(await ctx.data.countReplies(fid, parent.hash)).toBe(1);
+		// a replay of the same call changes nothing
+		await ctx.data.replaceCast({ ...parent, text: "the real cast" });
+		expect(await ctx.data.countReplies(fid, parent.hash)).toBe(1);
 	});
 });

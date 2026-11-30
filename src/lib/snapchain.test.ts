@@ -5,7 +5,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 // REAL module regardless. (Widened to `string` so TypeScript doesn't try
 // to resolve the query suffix.)
 const realSpecifier: string = "./snapchain?real=1";
-const { snapCastById, traverse } = (await import(realSpecifier)) as typeof import("./snapchain");
+const {
+	snapCastById,
+	snapHasReaction,
+	snapOnChainSigners,
+	snapReactionsByFid,
+	traverse,
+} = (await import(realSpecifier)) as typeof import("./snapchain");
 
 const realFetch = globalThis.fetch;
 
@@ -90,7 +96,12 @@ describe("traverse", () => {
 });
 
 describe("snapCastById — absence must be consistent", () => {
-	const message = { data: { fid: 1, timestamp: 1 }, hash: "0xabc", signature: "", signer: "" };
+	const message = {
+		data: { fid: 1, timestamp: 1 },
+		hash: "0xabc",
+		signature: "",
+		signer: "",
+	};
 
 	test("a 404 that clears on retry is a lagging replica, not absence", async () => {
 		const gateway = serveGateway([404, { body: message }]);
@@ -117,5 +128,75 @@ describe("snapCastById — absence must be consistent", () => {
 			throw new Error("ECONNRESET");
 		}) as unknown as typeof fetch;
 		await expect(snapCastById(1, "0xabc")).rejects.toThrow("ECONNRESET");
+	});
+});
+
+describe("a body that is not a page fails closed — the purge reads these as likes and as signers", () => {
+	// Read as "no messages", each of these made an irreversible delete
+	// possible: an empty like-set, or a signer that is "not registered".
+	test.each([
+		["an error envelope", { error: "upstream unavailable" }],
+		["a non-array", { messages: "not a list" }],
+		[
+			"a missing array on a page that is not the last one",
+			{ nextPageToken: "bmV4dA==" }, // base64 "next": not an end token
+		],
+	])("like-set refresh: %s throws instead of reading as no likes", async (_what, body) => {
+		const { calls } = serveGateway([{ body }]);
+		await expect(snapReactionsByFid(3319217, "Like")).rejects.toThrow();
+		expect(calls()).toBe(1); // not retried: the answer proves nothing either way
+	});
+
+	test("like-set refresh: an empty last page carries no array — an empty like-set", async () => {
+		serveGateway([{ body: {} }]);
+		expect(await snapReactionsByFid(3319217, "Like")).toEqual([]);
+	});
+
+	test("like-set refresh: a full page, then an empty last page without an array", async () => {
+		const like = {
+			data: { fid: 3319217, type: "MESSAGE_TYPE_REACTION_ADD", timestamp: 1 },
+			hash: `0x${"f".repeat(40)}`,
+		};
+		const { calls } = serveGateway([
+			{ body: { messages: [like], nextPageToken: "bmV4dA==" } },
+			{ body: {} },
+		]);
+		expect(await snapReactionsByFid(3319217, "Like")).toHaveLength(1);
+		expect(calls()).toBe(2);
+	});
+
+	test("the last-moment like re-check: an error body throws, it does not say 'not liked'", async () => {
+		serveGateway([{ body: { error: "upstream unavailable" } }]);
+		await expect(snapHasReaction(3319217, "0xabc", "Like")).rejects.toThrow();
+	});
+
+	test.each([
+		["an error envelope", { error: "registry down" }],
+		["a non-array", { events: { oops: true } }],
+	])("signer registry: %s throws instead of reading as not registered", async (_what, body) => {
+		serveGateway([{ body }]);
+		await expect(snapOnChainSigners(3319217)).rejects.toThrow();
+	});
+
+	test("signer registry: a fid with no registered signers carries no array", async () => {
+		serveGateway([{ body: {} }]);
+		expect(await snapOnChainSigners(3319217)).toEqual([]);
+	});
+
+	test("every gateway request carries a deadline: the client hands an AbortSignal to fetch", async () => {
+		// (the deadline itself is pinned in timers.test.ts: a request that never
+		// answers is aborted — Bun's own timeout would be six minutes)
+		const signals: (AbortSignal | null | undefined)[] = [];
+		globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+			signals.push(init?.signal);
+			return Response.json({});
+		}) as unknown as typeof fetch;
+		await snapOnChainSigners(3319217);
+		await snapReactionsByFid(3319217, "Like");
+		expect(signals).toHaveLength(2);
+		for (const signal of signals) {
+			expect(signal).toBeInstanceOf(AbortSignal);
+			expect(signal?.aborted).toBe(false);
+		}
 	});
 });

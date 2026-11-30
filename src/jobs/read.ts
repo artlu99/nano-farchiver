@@ -2,10 +2,11 @@ import type { Cast } from "@neynar/nodejs-sdk/build/api";
 import { cluster } from "radash";
 import { defaultRunContext, type RunContext } from "../ctx";
 import { mapWithConcurrency } from "../lib/concurrency";
-import { normalizeHash, type User } from "../lib/helpers";
+import { hash2filename, normalizeHash, type User } from "../lib/helpers";
 import { getCasts, getConversation } from "../lib/neynar";
 import { getUserFromShim } from "../lib/shim";
 import { traverse } from "../lib/snapchain";
+import type { RenderedEntryRef } from "../store/indexModel";
 
 export const isCastDeleted = (
 	hash: string,
@@ -22,6 +23,59 @@ export const markCastsDeleted = (
 	return ctx.data
 		.markDeleted(hashes, reason, deletedAt)
 		.then(() => hashes.length);
+};
+
+/**
+ * Release the tombstones an executor's own feed contradicts.
+ *
+ * getCasts records "not found upstream" on ONE answer that merely omitted the
+ * hash (src/lib/neynar.ts), and nothing else ever released that tombstone: a
+ * cast it wrongly wrote off stayed hidden for good — and, since the rotation
+ * sweep skips tombstoned casts, its thread stayed frozen. A cast the feed
+ * still lists is alive whatever a by-hash lookup once said, so those are
+ * released here, before the feed is tagged. "self-purge" tombstones are the
+ * owner's own doing and stay.
+ *
+ * If the archive holds the cast only as the minimal object self-heal built
+ * from a backup, the feed's full cast replaces it, and its render is marked
+ * stale so that the next render loop writes it again. Returns the released
+ * hashes.
+ */
+export const releaseGoneUpstreamTombstones = async (
+	casts: Cast[],
+	ctx: RunContext = defaultRunContext(),
+): Promise<string[]> => {
+	const listed = new Set(casts.map((cast) => normalizeHash(cast.hash)));
+	if (listed.size === 0) return [];
+	const contradicted = (await ctx.data.listDeleted()).filter(
+		(entry) =>
+			listed.has(normalizeHash(entry.hash)) &&
+			entry.reason.startsWith("not found upstream"),
+	);
+	const byHash = new Map(casts.map((cast) => [normalizeHash(cast.hash), cast]));
+	const staleRenders: RenderedEntryRef[] = [];
+	for (const { hash } of contradicted) {
+		await ctx.data.unmarkDeleted(hash);
+		const cast = byHash.get(normalizeHash(hash));
+		if (!cast) continue;
+		await ctx.data.tagCasts([cast]); // the index entry and the user, if absent
+		await ctx.data.replaceCast(cast); // the full cast, over a copy built from a backup
+		// A render made from the minimal copy must not stay: a reply count no
+		// real render has makes the next render loop rewrite the file.
+		staleRenders.push({
+			username: cast.author?.username ?? "null",
+			filename: hash2filename(hash, cast.timestamp),
+			embedsFp: "",
+			replyCount: -1,
+		});
+	}
+	await ctx.data.markRendered(staleRenders);
+	if (contradicted.length > 0) {
+		console.log(
+			`released ${contradicted.length} "not found upstream" tombstone(s) the feed contradicts: ${contradicted.map((entry) => entry.hash).join(", ")}`,
+		);
+	}
+	return contradicted.map((entry) => entry.hash);
 };
 
 export const filterNonDeletedCastHashes = (
@@ -169,7 +223,8 @@ export const processQueuedCast = async (
 
 	const phases: Promise<void>[] = [];
 
-	if (c.thread_hash) {
+	// A root cast's thread IS its own conversation: one fetch, not two.
+	if (c.thread_hash && normalizeHash(c.thread_hash) !== normalizeHash(c.hash)) {
 		phases.push(tagThreadConversation(c.thread_hash, ctx));
 	}
 

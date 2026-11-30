@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Cast } from "@neynar/nodejs-sdk/build/api";
+import { defaultRunContext } from "../ctx";
 import { getDb, initDb } from "../lib/db";
 import { normalizeHash } from "../lib/helpers";
 import {
@@ -24,6 +25,7 @@ import {
 	markCastsDeleted,
 	missingParentHashes,
 	missingQuotedHashes,
+	releaseGoneUpstreamTombstones,
 	tagCast,
 	tagCasts,
 } from "./read";
@@ -104,6 +106,54 @@ describe("deleted casts", () => {
 
 	test("filterNonDeletedCastHashes handles empty input", async () => {
 		expect(await filterNonDeletedCastHashes([])).toEqual([]);
+	});
+});
+
+describe("releaseGoneUpstreamTombstones", () => {
+	test("releases a 'not found upstream' tombstone on a cast the feed lists; a self-purge tombstone stays", async () => {
+		const gone = makeCast();
+		const purged = makeCast();
+		await markCastsDeleted([gone.hash], "not found upstream", 1000);
+		await markCastsDeleted(
+			[purged.hash],
+			"self-purge (not liked by owner)",
+			1000,
+		);
+
+		const released = await releaseGoneUpstreamTombstones([gone, purged]);
+		expect(released).toEqual([gone.hash]);
+		expect(await isCastDeleted(gone.hash)).toBe(false);
+		expect(await isCastDeleted(purged.hash)).toBe(true);
+	});
+
+	test("nothing tombstoned in the listing: nothing released", async () => {
+		const live = makeCast();
+		await tagCasts([live]);
+		expect(await releaseGoneUpstreamTombstones([live])).toEqual([]);
+		expect(await releaseGoneUpstreamTombstones([])).toEqual([]);
+	});
+
+	test("the feed's full cast replaces a copy built from a backup", async () => {
+		const real = makeCast({ text: "the real cast" });
+		// what self-heal builds from a backup: the author is a bare fid
+		const minimal = {
+			...real,
+			text: "",
+			author: { fid: real.author.fid },
+		} as unknown as Cast;
+		await defaultRunContext().data.restoreTombstonedCast(
+			minimal,
+			"not found upstream",
+			1000,
+		);
+		await releaseGoneUpstreamTombstones([real]);
+		const archived = await getCastFromHash(
+			real.hash,
+			undefined,
+			defaultRunContext(),
+		);
+		expect(archived?.text).toBe("the real cast");
+		expect(archived?.author.username).toBe(real.author.username);
 	});
 });
 

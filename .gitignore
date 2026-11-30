@@ -25,3 +25,8 @@ nohup.out
 public/
 logs/
 
+# backups: the manifest's cross-process lock and atomic-replace temp file
+# (src/lib/backup.ts) exist only while a writer runs — never backup data
+backups/manifest.jsonl.lock
+backups/manifest.jsonl.*.tmp
+

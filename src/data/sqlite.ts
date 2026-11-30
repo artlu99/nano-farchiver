@@ -200,6 +200,20 @@ WHERE NOT EXISTS (SELECT 1 FROM casts c WHERE c.hash = cast_quotes.quoted_hash)
 		tx(casts);
 	}
 
+	async replaceCast(cast: Cast): Promise<void> {
+		getDb()
+			.prepare(
+				"INSERT INTO casts (hash, fid, data, parent_fid, parent_hash) VALUES (?, ?, ?, ?, ?) ON CONFLICT(hash) DO UPDATE SET fid = excluded.fid, data = excluded.data, parent_fid = excluded.parent_fid, parent_hash = excluded.parent_hash",
+			)
+			.run(
+				normalizeHash(cast.hash),
+				cast.author?.fid ?? 0,
+				JSON.stringify(cast),
+				cast.parent_author?.fid,
+				cast.parent_hash ? normalizeHash(cast.parent_hash) : cast.parent_hash,
+			);
+	}
+
 	async getUser(fid: number): Promise<User | undefined> {
 		return getDb()
 			.query(

@@ -204,6 +204,22 @@ describe("web routes (bucket-backed)", () => {
 		expect(gatedPreview.status).toBe(200);
 		expect(await gatedPreview.text()).not.toContain("SECRET-TAIL-MARKER");
 
+		// The store as a URL sees it: `out/x/../decent-artlu/f` IS
+		// `out/decent-artlu/f`. A plain MemoryStore looks keys up exactly, so
+		// without this the attempts below passed on the vulnerable handler
+		// (the one that decoded the segment twice) as well.
+		const asked: string[] = [];
+		const plainGet = store.get.bind(store);
+		store.get = async (key: string) => {
+			const parts: string[] = [];
+			for (const part of key.split("/")) {
+				if (part === "..") parts.pop();
+				else if (part !== "." && part !== "") parts.push(part);
+			}
+			const normalized = parts.join("/");
+			asked.push(normalized);
+			return plainGet(normalized);
+		};
 		// every traversal shape is refused before any lookup
 		const attempts = [
 			`/browse/x%2F..%2Fdecent-artlu/${gated}`, // username segment
@@ -213,15 +229,39 @@ describe("web routes (bucket-backed)", () => {
 			`/browse/%2E%2E%2Fdecent-artlu/${gated}`,
 			`/browse/..%2F%2E%2E%2Fdecent-artlu/${gated}`,
 		];
-		for (const path of attempts) {
-			const res = await request(path);
-			expect(res.status).toBe(404);
-			expect(await res.text()).not.toContain("SECRET-TAIL-MARKER");
+		try {
+			for (const path of attempts) {
+				const res = await request(path);
+				expect(res.status).toBe(404);
+				expect(await res.text()).not.toContain("SECRET-TAIL-MARKER");
+			}
+		} finally {
+			store.get = plainGet;
 		}
+		// none of them even asked for the gated file
+		expect(asked.filter((key) => key.includes("decent-artlu"))).toEqual([]);
 		// …and the plain ungated path still works
 		expect(
 			(await request(`/browse/artlu/${encodeURIComponent(FILENAME_A)}`)).status,
 		).toBe(200);
+	});
+
+	test("nothing behind the paywall is cacheable — a stored paid page would reach the next unpaid visitor", async () => {
+		const gated = "20260101-000000-decentcc.md";
+		await putJSON(store, `out/decent-artlu/${gated}`, "gated body");
+
+		const preview = await request(`/browse/decent-artlu/${gated}`);
+		expect(preview.status).toBe(200);
+		expect(preview.headers.get("cache-control")).toBe("private, no-store");
+		// the paywall is disabled in this suite, so the paid path serves at once
+		const paid = await request(`/browse/decent-artlu/${gated}?pay=1`);
+		expect(await paid.text()).toContain("gated body");
+		expect(paid.headers.get("cache-control")).toBe("private, no-store");
+		// public pages stay cacheable as before
+		const publicPage = await request(
+			`/browse/artlu/${encodeURIComponent(FILENAME_A)}`,
+		);
+		expect(publicPage.headers.get("cache-control")).toBe("public, max-age=300");
 	});
 
 	test("POST /doIt forwards to the ARCHIVER binding (202)", async () => {
@@ -238,5 +278,53 @@ describe("web fixtures", () => {
 		expect(idx?.casts["0xaaa1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]?.[5]).toBe(
 			"hello world from the archive",
 		);
+	});
+	test("the gated page's pay path is never cacheable either — here with the paywall off", async () => {
+		const gated = "20260101-000000-decentdd.md";
+		const secret = `gated ${"body ".repeat(20)} SECRET-TAIL-2`;
+		await putJSON(store, `out/decent-artlu/${gated}`, secret);
+
+		// the paywall is off in this suite (no key): the pay path serves the
+		// full page — which must not be stored either. (The paid path behind a
+		// live paywall needs a real payment; the gate-unavailable answers are
+		// covered by gate.test.ts.)
+		const paid = await app.request(
+			`/browse/decent-artlu/${gated}?pay=1`,
+			undefined,
+			env,
+		);
+		expect(paid.status).toBe(200);
+		expect(paid.headers.get("cache-control")).toBe("private, no-store");
+		expect(await paid.text()).toContain("SECRET-TAIL-2");
+	});
+
+	test("GET /runs/status: running and stale are the archiver's lock view; the rest is its progress object", async () => {
+		const proxy = (answer: unknown): Env =>
+			({
+				...env,
+				ARCHIVER: { fetch: async () => Response.json(answer) },
+			}) as unknown as Env;
+		const stale = await app.request(
+			"/runs/status",
+			undefined,
+			proxy({
+				running: false,
+				stale: true,
+				progress: { running: true, phase: "fetch", lastLine: "sweep 3/40" },
+			}),
+		);
+		// the progress object's own `running` is not trusted
+		expect(await stale.json()).toMatchObject({
+			running: false,
+			stale: true,
+			phase: "fetch",
+			lastLine: "sweep 3/40",
+		});
+		const live = await app.request(
+			"/runs/status",
+			undefined,
+			proxy({ running: true, stale: false, progress: {} }),
+		);
+		expect(await live.json()).toMatchObject({ running: true, stale: false });
 	});
 });

@@ -181,15 +181,18 @@ export class StoreArchiveData implements ArchiveData {
 		const normalized = [...new Set(hashes.map(normalizeHash))];
 		if (normalized.length === 0) return;
 		// Objects first (create-only — INSERT OR IGNORE), then the index commit.
-		await mapWithConcurrency(normalized, PUT_CONCURRENCY, async (hash) =>
-			putJSON(
-				this.store,
-				deletedKey(hash),
-				{ reason, deleted_at: deletedAt },
-				{
-					ifNoneMatch: "*",
-				},
-			).catch(ignoreCreateRace), // already tombstoned — the SQLite INSERT OR IGNORE semantics
+		await mapWithConcurrency(
+			normalized,
+			PUT_CONCURRENCY,
+			async (hash) =>
+				putJSON(
+					this.store,
+					deletedKey(hash),
+					{ reason, deleted_at: deletedAt },
+					{
+						ifNoneMatch: "*",
+					},
+				).catch(ignoreCreateRace), // already tombstoned — the SQLite INSERT OR IGNORE semantics
 		);
 		await this.commit((index) => {
 			for (const hash of normalized) {
@@ -365,6 +368,24 @@ export class StoreArchiveData implements ArchiveData {
 			for (const parentKey of touchedParents) {
 				const parent = draft.casts[parentKey];
 				if (parent) parent[4] = repliesTo(draft, parentKey, parent[0]);
+			}
+		});
+	}
+
+	async replaceCast(cast: Cast): Promise<void> {
+		const hash = normalizeHash(cast.hash);
+		// Object first, then the index entry.
+		await this.store.put(castKey(hash), JSON.stringify(cast));
+		await this.commit((draft) => {
+			const entry = indexEntryFor(cast);
+			// the entry describes the same cast, so its reply count is still right
+			entry[4] = draft.casts[hash]?.[4] ?? repliesTo(draft, hash, entry[0]);
+			draft.casts[hash] = entry;
+			const quotes = [...new Set(quoteHashes(cast))];
+			if (quotes.length > 0) {
+				draft.quotes[hash] = [
+					...new Set([...(draft.quotes[hash] ?? []), ...quotes]),
+				];
 			}
 		});
 	}

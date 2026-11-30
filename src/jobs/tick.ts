@@ -1,11 +1,17 @@
 import type { Cast } from "@neynar/nodejs-sdk/build/api";
 import type { RunContext } from "../ctx";
+import {
+	composeFlushFailure,
+	messageOf,
+	type Thrown,
+} from "../lib/flushFailure";
 import { normalizeHash } from "../lib/helpers";
 import { getCronFeed, getReplies } from "../lib/neynar";
 import {
 	drainMissingCasts,
 	hasCastInDb,
 	processQueuedCast,
+	releaseGoneUpstreamTombstones,
 	tagCasts,
 } from "./read";
 import { writeLoop } from "./write";
@@ -26,9 +32,17 @@ import { writeLoop } from "./write";
  *      in steady state)
  * All index mutations are deferred and flushed as ONE PUT at the end; a
  * crashed tick loses only the buffered index (objects persist; the next
- * tick re-tags by re-crawl). Self-heal from backups/ is NOT part of the
- * tick — Workers cannot see local backups/; run `bun run doIt` locally for
- * that (no-op unless a manifest entry is missing).
+ * tick re-tags by re-crawl). The sweep cursor is persisted only after that
+ * flush landed: a failed flush drops the buffered index, and a cursor
+ * already past it would skip those casts for a whole rotation.
+ *
+ * However the tick fails — itself, the flush, the cursor write — it always
+ * ends with its terminal progress event (running:false), and when the tick
+ * and its flush both fail, the one error it throws names both.
+ *
+ * Self-heal from backups/ is NOT part of the tick — Workers cannot see
+ * local backups/; run `bun run doIt` locally for that (no-op unless a
+ * manifest entry is missing).
  */
 export interface TickOptions {
 	/** Max feed casts whose conversations are hydrated this tick. */
@@ -155,13 +169,21 @@ export const runTick = async (
 	let offset = 0;
 	let renders = 0;
 	let scanned = 0;
-	let runError: unknown;
+	// The sweep loop ran to its end, so the cursor is due. It is not written
+	// where the loop ends: it moves in the `finally`, after the index flush.
+	let sweepFinished = false;
+	// What failed, if anything — the tick itself, then its two closing writes.
+	let runFailure: Thrown | undefined;
+	let flushFailure: Thrown | undefined;
+	let cursorFailure: Thrown | undefined;
 	try {
 		await ctx.data.deferCommits();
 		const casts = await getCronFeed(fid, ctx);
 		const replies = await getReplies(fid, ctx);
 		all = [...casts.casts, ...replies.casts];
-		const feedByHash = new Map(all.map((cast) => [normalizeHash(cast.hash), cast]));
+		const feedByHash = new Map(
+			all.map((cast) => [normalizeHash(cast.hash), cast]),
+		);
 		progress("feeds", `feeds: ${all.length} casts in feed`);
 
 		// Identify unknown casts BEFORE tagging (tagging makes them known).
@@ -171,6 +193,9 @@ export const runTick = async (
 		}
 		unknown = unknownCasts.length;
 
+		// A cast the feed still lists is alive, whatever a by-hash lookup
+		// once answered: drop a "not found upstream" tombstone before tagging.
+		await releaseGoneUpstreamTombstones(all, ctx);
 		await tagCasts(all, ctx);
 		progress("hydrate", `tagged ${all.length} casts, ${unknown} new`);
 
@@ -228,7 +253,7 @@ export const runTick = async (
 			}
 		}
 
-		await ctx.data.setSetting(tickCursorKey(fid), String(offset));
+		sweepFinished = true;
 
 		progress("drain", "draining missing casts");
 		await drainMissingCasts(2, ctx);
@@ -243,21 +268,43 @@ export const runTick = async (
 		renders = renderResult.written;
 		scanned = renderResult.scanned;
 	} catch (error) {
-		runError = error;
-		throw error;
+		// Kept, not rethrown: the closing writes in the `finally` run first,
+		// and what the tick ends with is decided once they have — below.
+		runFailure = { error };
 	} finally {
-		await ctx.data.flushCommits();
-		// Terminal event: without an explicit running:false write the last
-		// mid-run snapshot (running/render) sticks in meta/run-status.json
-		// forever — the web status block would show "running" indefinitely.
+		// Caught, not thrown: a throw from here would skip the terminal event
+		// below, and when the tick failed too, the flush error on its own must
+		// not replace the tick's.
+		try {
+			await ctx.data.flushCommits();
+		} catch (error) {
+			flushFailure = { error };
+		}
+
+		// The cursor moves only once this tick's index mutations are in the
+		// bucket. flushCommits has already dropped them when it rejects: a
+		// cursor advanced past that window would skip its casts for a whole
+		// rotation. Left where it is, the next tick re-sweeps the window and
+		// regenerates them. The other way round is safe — a cursor PUT that
+		// fails after a good flush only makes the next tick repeat it.
+		if (sweepFinished && flushFailure === undefined) {
+			try {
+				await ctx.data.setSetting(tickCursorKey(fid), String(offset));
+			} catch (error) {
+				cursorFailure = { error };
+			}
+		}
+
+		// Terminal event — the tick's last act, whatever failed above.
+		// Without an explicit running:false write, the last mid-run snapshot
+		// (a render/sweep line, no completedAt, no "failed:" line) is all
+		// meta/run-status.json ever shows of this tick. It names the tick's
+		// own error when there is one, else the closing failure.
 		if (onProgress) {
 			const completedAt = Date.now();
-			const errorMessage =
-				runError === undefined
-					? undefined
-					: runError instanceof Error
-						? runError.message
-						: String(runError);
+			const failure = runFailure ?? flushFailure ?? cursorFailure;
+			const message =
+				failure === undefined ? undefined : messageOf(failure.error);
 			onProgress({
 				running: false,
 				fid,
@@ -272,11 +319,34 @@ export const runTick = async (
 				renders,
 				scanned,
 				failures,
-				lastLine: errorMessage ? `failed: ${errorMessage}` : "done",
-				...(errorMessage ? { error: errorMessage } : {}),
+				lastLine: message === undefined ? "done" : `failed: ${message}`,
+				...(message === undefined ? {} : { error: message }),
 			});
 		}
 	}
+
+	// What the tick ends with: its own error, unchanged — unless the flush
+	// failed too. The dropped index writes are the bigger loss, so the flush
+	// leads there, with the tick's error as `cause` (the flush error thrown
+	// alone would hide why the tick failed).
+	if (flushFailure !== undefined) {
+		throw runFailure === undefined
+			? flushFailure.error
+			: composeFlushFailure(flushFailure.error, runFailure.error);
+	}
+	if (runFailure !== undefined) {
+		// A cursor that did not persist only makes the next tick repeat this
+		// window, so it must not replace the tick's own error — but it is
+		// reported, not dropped.
+		if (cursorFailure !== undefined) {
+			console.error(
+				"tick: sweep cursor not persisted — the next tick repeats this window:",
+				messageOf(cursorFailure.error),
+			);
+		}
+		throw runFailure.error;
+	}
+	if (cursorFailure !== undefined) throw cursorFailure.error;
 
 	return {
 		feedCasts: all.length,

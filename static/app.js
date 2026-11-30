@@ -86,14 +86,18 @@
 
 	function renderRun(p) {
 		if (!p || typeof p !== "object") return;
-		// The server reports `stale` when the run lock is held but its holder's
-		// heartbeat stopped (crash/reboot); a running flag older than 10 min
-		// with no word from the server is treated the same.
+		// The server owns `stale`: it reports it when the run lock is held but
+		// its holder's heartbeat stopped (crash/reboot). `running` comes from
+		// the lock, so right after a run starts the status object still holds
+		// the PREVIOUS run's snapshot — an age heuristic on it branded every
+		// fresh run "stale" for its first polls. Only a proxy that predates
+		// the `stale` field (it answers no boolean) gets the heuristic.
 		const STALE_MS = 10 * 60 * 1000;
 		const stale =
-			p.stale === true ||
-			(p.running === true &&
-				(!p.updatedAt || Date.now() - p.updatedAt > STALE_MS));
+			typeof p.stale === "boolean"
+				? p.stale
+				: p.running === true &&
+					(!p.updatedAt || Date.now() - p.updatedAt > STALE_MS);
 		const running = p.running === true && !stale;
 		runEls.badge.textContent = running
 			? "running"

@@ -101,13 +101,19 @@ describe("S3Store key safety", () => {
 				accessKeyId: "k",
 				secretAccessKey: "s",
 			});
-			for (const key of ["out/x/../gated/f.md", "../casts/a.json", "out/./f.md"]) {
+			for (const key of [
+				"out/x/../gated/f.md",
+				"../casts/a.json",
+				"out/./f.md",
+			]) {
 				await expect(store.get(key)).rejects.toThrow("unsafe object key");
 				await expect(store.put(key, "x")).rejects.toThrow("unsafe object key");
 				await expect(store.deleteKey(key)).rejects.toThrow("unsafe object key");
 			}
 			// ordinary keys pass the guard (and reach the stubbed network)
-			await expect(store.get("out/gated/f.md")).rejects.toThrow("NETWORK REACHED");
+			await expect(store.get("out/gated/f.md")).rejects.toThrow(
+				"NETWORK REACHED",
+			);
 		} finally {
 			globalThis.fetch = realFetch;
 		}

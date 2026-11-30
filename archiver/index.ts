@@ -18,7 +18,9 @@ import { S3Store } from "../src/store/s3";
  * Single-writer: the bucket lock in src/lib/runLock.ts — the SAME lock the
  * server poller and the manual writers (`bun run doIt`, `purge run`) take —
  * held through `withRunLock`: renewed for a long run, released whatever
- * happens, and a crashed run's lock is taken over after 30 minutes. The
+ * happens, and a crashed run's lock is taken over once its lease runs out
+ * (LOCK_TTL_MS). This worker executes a tick only when ENABLE_TICKS is
+ * "1": see the field. The
  * executors used to lock different things (flock on the server, a lock
  * object here) and none knew about the others. Overlapping invocations lose
  * the lock race and no-op. The tick is bounded; a crashed tick loses only
@@ -34,9 +36,19 @@ export interface Env {
 	ARCHIVER_FID?: string;
 	HYDRATE_BUDGET?: string;
 	TICK_MS?: string;
+	/**
+	 * "1" lets this Worker execute ticks (`POST /runs`, `scheduled`). Off by
+	 * default: on Workers Free a tick is cut off at the CPU limit before its
+	 * cleanup runs, and the bucket lock it has already taken would then
+	 * refuse the server poller — the production executor — until it expires.
+	 * A stray request must not be able to do that.
+	 */
+	ENABLE_TICKS?: string;
 }
 
 const archiverFid = (env: Env): number => Number(env.ARCHIVER_FID ?? 3319217);
+
+const ticksEnabled = (env: Env): boolean => env.ENABLE_TICKS === "1";
 
 // The S3 client is stateless: one per isolate is fine.
 let store: S3Store | undefined;
@@ -59,7 +71,8 @@ const getStore = (env: Env): S3Store => {
  * used to be) would hand each request the previous run's state, and was
  * module-level mutable state to boot.
  */
-const newContext = (env: Env): RunContext => createStoreRunContext(getStore(env));
+const newContext = (env: Env): RunContext =>
+	createStoreRunContext(getStore(env));
 
 const tickOptions = (env: Env, status: StatusWriter) => ({
 	hydrateBudget: Number(env.HYDRATE_BUDGET ?? 40),
@@ -115,6 +128,12 @@ export default {
 	async fetch(request: Request, env: Env): Promise<Response> {
 		const url = new URL(request.url);
 		if (request.method === "POST" && url.pathname === "/runs") {
+			if (!ticksEnabled(env)) {
+				return Response.json(
+					{ queued: false, reason: "executor-disabled" },
+					{ status: 501 },
+				);
+			}
 			return handleRun(env);
 		}
 		// Inverted lockfile (MIGRATION.md §10.7): a tiny marker the server
@@ -127,7 +146,9 @@ export default {
 			return Response.json({ requested: true });
 		}
 		if (request.method === "GET" && url.pathname === "/runs/status") {
-			return Response.json(await readRunStatus(getStore(env), archiverFid(env)));
+			return Response.json(
+				await readRunStatus(getStore(env), archiverFid(env)),
+			);
 		}
 		if (url.pathname === "/health") {
 			return Response.json({ status: "ok" });
@@ -136,6 +157,12 @@ export default {
 	},
 
 	async scheduled(_event: ScheduledEvent, env: Env): Promise<void> {
+		if (!ticksEnabled(env)) {
+			console.log(
+				"scheduled tick skipped: this worker does not execute ticks (ENABLE_TICKS)",
+			);
+			return;
+		}
 		try {
 			const result = await runLockedTick(env);
 			console.log(

@@ -1,4 +1,4 @@
-import { s3ConfigFromEnv, S3Store } from "../store/s3";
+import { S3Store, s3ConfigFromEnv } from "../store/s3";
 import type { ArchiveStore } from "../store/types";
 import { RunBusyError, withRunLock } from "./runLock";
 import { StatusWriter } from "./runStatus";
@@ -20,32 +20,32 @@ export const MANUAL_HEARTBEAT_MS = 60_000;
  * flat shape, without the tick counters.
  */
 export interface ManualRunProgress {
-  running: boolean;
-  fid: number;
-  phase: "manual" | "idle";
-  startedAt: number;
-  updatedAt: number;
-  completedAt?: number;
-  error?: string;
-  lastLine: string;
+	running: boolean;
+	fid: number;
+	phase: "manual" | "idle";
+	startedAt: number;
+	updatedAt: number;
+	completedAt?: number;
+	error?: string;
+	lastLine: string;
 }
 
 export interface LockedCommandOptions {
-  fid: number;
-  /** The archive bucket. Defaults to the production one (S3_* env). */
-  store?: ArchiveStore;
-  /** Status heartbeat interval; MANUAL_HEARTBEAT_MS unless a test says otherwise. */
-  heartbeatMs?: number;
-  /** Lock renewal cadence (src/lib/runLock.ts); the default suits every real run. */
-  renewIntervalMs?: number;
+	fid: number;
+	/** The archive bucket. Defaults to the production one (S3_* env). */
+	store?: ArchiveStore;
+	/** Status heartbeat interval; MANUAL_HEARTBEAT_MS unless a test says otherwise. */
+	heartbeatMs?: number;
+	/** Lock renewal cadence (src/lib/runLock.ts); the default suits every real run. */
+	renewIntervalMs?: number;
 }
 
 const messageOf = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
+	error instanceof Error ? error.message : String(error);
 
 const neverKeepAlive = (timer: ReturnType<typeof setInterval>): void => {
-  // Bun: a heartbeat must not hold the process open once the run is over.
-  (timer as unknown as { unref?: () => void }).unref?.();
+	// Bun: a heartbeat must not hold the process open once the run is over.
+	(timer as unknown as { unref?: () => void }).unref?.();
 };
 
 /**
@@ -64,72 +64,78 @@ const neverKeepAlive = (timer: ReturnType<typeof setInterval>): void => {
  * process exit code: 0, 1 (the command threw), or EXIT_LOCK_BUSY.
  */
 export const lockedCommand = async (
-  label: string,
-  options: LockedCommandOptions,
-  command: (store: ArchiveStore, line: (text: string) => void) => Promise<void>,
+	label: string,
+	options: LockedCommandOptions,
+	command: (store: ArchiveStore, line: (text: string) => void) => Promise<void>,
 ): Promise<number> => {
-  try {
-    const store = options.store ?? new S3Store(s3ConfigFromEnv());
-    const writer = new StatusWriter<ManualRunProgress>(store);
-    let startedAt = 0;
-    let lastLine = `${label}: starting`;
-    let failure: string | undefined;
-    const snapshot = (running: boolean): ManualRunProgress => ({
-      running,
-      fid: options.fid,
-      phase: running ? "manual" : "idle",
-      startedAt,
-      updatedAt: Date.now(),
-      ...(failure === undefined ? {} : { error: failure }),
-      lastLine,
-    });
+	try {
+		const store = options.store ?? new S3Store(s3ConfigFromEnv());
+		const writer = new StatusWriter<ManualRunProgress>(store);
+		let startedAt = 0;
+		let lastLine = `${label}: starting`;
+		let failure: string | undefined;
+		// `at` is stamped once per snapshot, so the terminal one carries the
+		// same instant as updatedAt and as completedAt.
+		const snapshot = (
+			running: boolean,
+			at = Date.now(),
+		): ManualRunProgress => ({
+			running,
+			fid: options.fid,
+			phase: running ? "manual" : "idle",
+			startedAt,
+			updatedAt: at,
+			...(failure === undefined ? {} : { error: failure }),
+			lastLine,
+		});
 
-    await withRunLock(
-      store,
-      async () => {
-        // the run starts when the lock becomes ours — /runs/status matches the
-        // heartbeat against the lock's own takenAt
-        startedAt = Date.now();
-        writer.push(snapshot(true)); // say so before any work
-        const heartbeat = setInterval(
-          () => writer.push(snapshot(true)),
-          options.heartbeatMs ?? MANUAL_HEARTBEAT_MS,
-        );
-        neverKeepAlive(heartbeat);
-        try {
-          await command(store, (text) => {
-            lastLine = text;
-            writer.push(snapshot(true));
-          });
-        } catch (error) {
-          failure = messageOf(error);
-          lastLine = `failed: ${failure}`;
-          throw error;
-        } finally {
-          clearInterval(heartbeat);
-          writer.push({ ...snapshot(false), completedAt: Date.now() }); // terminal: always written
-          await writer.flush(); // landed BEFORE withRunLock releases the lock
-        }
-      },
-      {
-        renewIntervalMs: options.renewIntervalMs,
-        onLost: (reason) => {
-          // Another executor is writing the bucket now. Stop the way a crash
-          // would — at once, with no cleanup writes — and say why.
-          console.error(
-            `${label}: ${reason} — stopping without releasing; the next run re-tags whatever this one buffered`,
-          );
-          process.exit(1);
-        },
-      },
-    );
-    return 0;
-  } catch (error) {
-    if (error instanceof RunBusyError) {
-      console.error(`${label}: ${error.message} — nothing was done`);
-      return EXIT_LOCK_BUSY;
-    }
-    console.error(`${label} failed: ${messageOf(error)}`);
-    return 1;
-  }
+		await withRunLock(
+			store,
+			async () => {
+				// the run starts when the lock becomes ours — /runs/status matches the
+				// heartbeat against the lock's own takenAt
+				startedAt = Date.now();
+				writer.push(snapshot(true)); // say so before any work
+				const heartbeat = setInterval(
+					() => writer.push(snapshot(true)),
+					options.heartbeatMs ?? MANUAL_HEARTBEAT_MS,
+				);
+				neverKeepAlive(heartbeat);
+				try {
+					await command(store, (text) => {
+						lastLine = text;
+						writer.push(snapshot(true));
+					});
+				} catch (error) {
+					failure = messageOf(error);
+					lastLine = `failed: ${failure}`;
+					throw error;
+				} finally {
+					clearInterval(heartbeat);
+					const completedAt = Date.now();
+					writer.push({ ...snapshot(false, completedAt), completedAt }); // terminal: always written
+					await writer.flush(); // landed BEFORE withRunLock releases the lock
+				}
+			},
+			{
+				renewIntervalMs: options.renewIntervalMs,
+				onLost: (reason) => {
+					// Another executor is writing the bucket now. Stop the way a crash
+					// would — at once, with no cleanup writes — and say why.
+					console.error(
+						`${label}: ${reason} — stopping without releasing; the next run re-tags whatever this one buffered`,
+					);
+					process.exit(1);
+				},
+			},
+		);
+		return 0;
+	} catch (error) {
+		if (error instanceof RunBusyError) {
+			console.error(`${label}: ${error.message} — nothing was done`);
+			return EXIT_LOCK_BUSY;
+		}
+		console.error(`${label} failed: ${messageOf(error)}`);
+		return 1;
+	}
 };

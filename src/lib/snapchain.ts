@@ -2,6 +2,7 @@ import type { Message } from "@farcaster/core";
 import { fetcher } from "itty-fetcher";
 import { retry, sift } from "radash";
 import { expBackoff, normalizeHash } from "./helpers";
+import { fetchWithDeadline } from "./timeouts";
 import { timeAsync } from "./timers";
 
 const PAGE_SIZE = 100;
@@ -13,6 +14,8 @@ const MAX_SIZE = 1000;
 
 const api = fetcher({
 	base: "https://snap.farcaster.xyz:3381/v1",
+	// never hang a run (src/lib/timeouts.ts)
+	fetch: fetchWithDeadline(),
 	headers: { Accept: "application/json" },
 });
 
@@ -76,6 +79,47 @@ const isEndPageToken = (token: string | undefined): boolean => {
 	}
 };
 
+/**
+ * The messages of a gateway page — or a throw. A body that is not a page
+ * proves nothing, and read as "no messages" it fails OPEN: an empty like-set
+ * deletes casts the owner likes. An empty LAST page legitimately carries no
+ * array (proto JSON omits empty lists), so that much is allowed; an error
+ * envelope, a non-array, or a missing array on a page that is not the last
+ * one is a transport-class error, which every caller already treats as FAIL.
+ */
+const pageMessages = (
+	res:
+		| {
+				messages?: SnapMessage[] | null;
+				nextPageToken?: string;
+				error?: unknown;
+		  }
+		| null
+		| undefined,
+	path: string,
+): SnapMessage[] => {
+	const describe = () => JSON.stringify(res ?? null).slice(0, 200);
+	if (!res || typeof res !== "object")
+		throw new Error(
+			`gateway response from ${path} is not an object: ${describe()}`,
+		);
+	if (res.error !== undefined && res.error !== null)
+		throw new Error(
+			`gateway answered ${path} with an error body: ${JSON.stringify(res.error).slice(0, 200)}`,
+		);
+	if (res.messages === undefined || res.messages === null) {
+		if (isEndPageToken(res.nextPageToken)) return []; // an empty last page
+		throw new Error(
+			`gateway page from ${path} has no messages array but is not the last page: ${describe()}`,
+		);
+	}
+	if (!Array.isArray(res.messages))
+		throw new Error(
+			`gateway response from ${path} has no messages array: ${describe()}`,
+		);
+	return res.messages;
+};
+
 const fetchAllSnapMessages = async (
 	path: string,
 	params: Record<string, string | number | boolean>,
@@ -94,7 +138,7 @@ const fetchAllSnapMessages = async (
 				query,
 			}),
 		);
-		all.push(...(res.messages ?? []));
+		all.push(...pageMessages(res, path));
 		if (isEndPageToken(res.nextPageToken) || all.length >= maxMessages) {
 			return all.slice(0, maxMessages);
 		}
@@ -175,7 +219,7 @@ export const snapHasReaction = async (
 				{ query },
 			),
 		);
-		for (const msg of res.messages ?? []) {
+		for (const msg of pageMessages(res, "/reactionsByTarget")) {
 			if (msg.data?.fid === fid) return true;
 		}
 		if (isEndPageToken(res.nextPageToken)) return false;
@@ -187,11 +231,29 @@ export const snapOnChainSigners = async (
 	fid: number,
 ): Promise<SnapSignerEvent[]> => {
 	const res = await retry({ times: 5, backoff: expBackoff }, () =>
-		api.get<{ events?: SnapSignerEvent[] }>("/onChainSignersByFid", {
-			query: { fid, pageSize: 100 },
-		}),
+		api.get<{ events?: SnapSignerEvent[]; error?: unknown }>(
+			"/onChainSignersByFid",
+			{
+				query: { fid, pageSize: 100 },
+			},
+		),
 	);
-	return res.events ?? [];
+	// An empty registry carries no array (proto JSON omits empty lists); an
+	// error body or a non-array does not mean "not registered".
+	if (!res || typeof res !== "object")
+		throw new Error(
+			"gateway response from /onChainSignersByFid is not an object",
+		);
+	if (res.error !== undefined && res.error !== null)
+		throw new Error(
+			`gateway answered /onChainSignersByFid with an error body: ${JSON.stringify(res.error).slice(0, 200)}`,
+		);
+	const events = res.events ?? [];
+	if (!Array.isArray(events))
+		throw new Error(
+			"gateway response from /onChainSignersByFid has no events array",
+		);
+	return events;
 };
 
 export const snapSubmitMessage = async (

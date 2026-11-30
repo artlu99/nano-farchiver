@@ -1,3 +1,11 @@
+/**
+ * Per-run state that used to live in module globals (jobs/read.ts
+ * `missingCastHashes` + `userCache`), bundled with the data backend. Module
+ * globals are cross-request state in a Worker — everything jobs/ does now
+ * goes through a context; the default context keeps the old single-process
+ * behavior until cutover.
+ */
+import type { Conversation } from "@neynar/nodejs-sdk/build/api";
 import { SqliteArchiveData } from "./data/sqlite";
 import { StoreArchiveData } from "./data/store";
 import type { ArchiveData } from "./data/types";
@@ -6,13 +14,6 @@ import { FsRenderSink, type RenderSink, StoreRenderSink } from "./sink";
 import { S3Store, s3ConfigFromEnv } from "./store/s3";
 import type { ArchiveStore } from "./store/types";
 
-/**
- * Per-run state that used to live in module globals (jobs/read.ts
- * `missingCastHashes` + `userCache`), bundled with the data backend. Module
- * globals are cross-request state in a Worker — everything jobs/ does now
- * goes through a context; the default context keeps the old single-process
- * behavior until cutover.
- */
 export interface RunContext {
 	readonly data: ArchiveData;
 	readonly missingCastHashes: Set<string>;
@@ -27,6 +28,15 @@ export interface RunContext {
 	readonly feedCache: Map<number, string>;
 	readonly repliesCache: Map<number, string>;
 	readonly conversationCache: Map<string, string>;
+	/** Conversations being fetched right now, shared by every concurrent asker. */
+	readonly conversationInFlight: Map<string, Promise<Conversation>>;
+	/**
+	 * Hashes THIS run has written off as "not found upstream" (getCasts, on
+	 * one answer that omitted them). Self-heal runs in the same run and must
+	 * not take such a tombstone — written moments earlier, on that one
+	 * answer — as proof that a cast is gone.
+	 */
+	readonly goneUpstreamThisRun: Set<string>;
 }
 
 /** Fresh per-run scratch space — nothing here may outlive a run. */
@@ -36,6 +46,8 @@ const runCaches = () => ({
 	feedCache: new Map<number, string>(),
 	repliesCache: new Map<number, string>(),
 	conversationCache: new Map<string, string>(),
+	conversationInFlight: new Map<string, Promise<Conversation>>(),
+	goneUpstreamThisRun: new Set<string>(),
 });
 
 export const createSqliteRunContext = (): RunContext => ({

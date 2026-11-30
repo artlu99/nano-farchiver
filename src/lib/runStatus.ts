@@ -1,8 +1,13 @@
 import type { TickProgress } from "../jobs/tick";
 import { tickCursorKey } from "../jobs/tick";
-import { runLockState } from "./runLock";
-import { getJSON, runStatusKey, settingKey, writeRunStatus } from "../store/indexModel";
+import {
+	getJSON,
+	runStatusKey,
+	settingKey,
+	writeRunStatus,
+} from "../store/indexModel";
 import type { ArchiveStore } from "../store/types";
+import { runLockState } from "./runLock";
 
 /**
  * How long a run's own progress snapshot may go quiet before its `running`
@@ -26,17 +31,32 @@ const PROGRESS_INTERVAL_MS = 2_000;
  * (`bun run doIt`, `purge run`) its own — every executor that holds the lock
  * is reported `running`, so each has to keep the heartbeat honest.
  */
-export class StatusWriter<T extends { running: boolean } = TickProgress> {
+export class StatusWriter<
+	T extends { running: boolean; phase?: string } = TickProgress,
+> {
 	private chain: Promise<unknown> = Promise.resolve();
 	private lastPush = 0;
+	private lastPhase: string | undefined;
 
 	constructor(private readonly store: ArchiveStore) {}
 
 	/** Never throws; never blocks. Terminal events (running:false) always write. */
 	readonly push = (progress: T): void => {
 		const now = Date.now();
-		if (progress.running && now - this.lastPush < PROGRESS_INTERVAL_MS) return;
+		// A phase change is always written; the throttle is for the updates
+		// inside a phase. It used to drop a phase that began less than 2 s
+		// after the last write (drain → render), leaving the page on a phase
+		// that had already finished.
+		const phaseChanged =
+			progress.phase !== undefined && progress.phase !== this.lastPhase;
+		if (
+			progress.running &&
+			!phaseChanged &&
+			now - this.lastPush < PROGRESS_INTERVAL_MS
+		)
+			return;
 		this.lastPush = now;
+		this.lastPhase = progress.phase;
 		this.chain = this.chain
 			.then(() => writeRunStatus(this.store, progress))
 			.catch(() => {});
@@ -75,7 +95,7 @@ export const readRunStatus = async (
 		progress = undefined;
 	}
 
-	const lock = await runLockState(store);
+	const lock = await runLockState(store, now);
 	let running = lock.fresh;
 	let stale = false;
 	const heartbeat = progress as Partial<TickProgress> | undefined;

@@ -7,9 +7,12 @@ import {
 	readManifest,
 	sha256Hex,
 } from "./backup";
+import { ARCHIVER_FID } from "./config";
 import { normalizeHash, strip0x } from "./helpers";
-import { snapOnChainSigners } from "./snapchain";
+import { type SnapSignerEvent, snapOnChainSigners } from "./snapchain";
 
+/** The level a PASSED gate reached. "hash+sig" is a failure's level only:
+ * the signer check fails closed, so nothing passes below hash+sig+signer. */
 export type VerifyLevel = "hash+sig" | "hash+sig+signer";
 
 export interface GateChecks {
@@ -18,7 +21,7 @@ export interface GateChecks {
 	ed25519_signature: boolean;
 	fid_network_type: boolean;
 	sha256_matches_manifest: boolean;
-	signer_registered: boolean | null; // null = couldn't check (degraded)
+	signer_registered: boolean | null; // null = the registry could not be read; the gate then fails
 	text_matches_local_archive: boolean | null; // null = no local row to compare
 }
 
@@ -48,25 +51,70 @@ const emptyChecks = (): GateChecks => ({
 	text_matches_local_archive: null,
 });
 
-/** Latest on-chain signer event for `keyHex` is ADD? null = gateway unavailable (degraded). */
+/** The registry has no event at all for a key. */
+export const SIGNER_EVENT_NONE = "SIGNER_EVENT_TYPE_NONE";
+
+/**
+ * A signer key in one spelling — lower-case hex, no `0x` — so that both
+ * readers of the registry compare like with like. They used to differ: the
+ * doctor derived a bare hex key, the gate read the `0x`-prefixed one in the
+ * backup, and each compared it to the registry's string as-is. At most one of
+ * the two could ever match a correctly registered key.
+ */
+export const signerKeyHex = (key: string | undefined): string =>
+	strip0x((key ?? "").trim().toLowerCase());
+
+/**
+ * `eventType` of the latest KeyRegistry event for `key` (either spelling),
+ * SIGNER_EVENT_NONE when the key has no event. Latest means the highest block
+ * number, not the last list entry: the list order is the gateway's to choose.
+ */
+const latestSignerEventType = (
+	events: SnapSignerEvent[],
+	key: string,
+): string => {
+	const wanted = signerKeyHex(key);
+	let latest: { block: number; eventType: string } | undefined;
+	for (const event of events) {
+		if (signerKeyHex(event.signerEventBody?.key) !== wanted) continue;
+		const block = event.blockNumber ?? 0;
+		if (!latest || block >= latest.block) {
+			latest = {
+				block,
+				eventType: `${event.signerEventBody.eventType ?? ""}`,
+			};
+		}
+	}
+	return latest ? latest.eventType : SIGNER_EVENT_NONE;
+};
+
+/**
+ * Where `keyHex` stands in `fid`'s on-chain signer registry: the latest
+ * event's type, SIGNER_EVENT_NONE when it was never registered, or null when
+ * the registry could not be read (unreachable, or a body that is not a list
+ * of events). A network error is an answer of "unknown", never of "no".
+ */
+export const signerEventState = async (
+	fid: number,
+	keyHex: string,
+): Promise<string | null> => {
+	try {
+		return latestSignerEventType(await snapOnChainSigners(fid), keyHex);
+	} catch {
+		return null;
+	}
+};
+
+/**
+ * Is the latest on-chain signer event for `keyHex` ADD? null = the registry
+ * could not be read; the gate fails closed on it.
+ */
 export const signerRegistered = async (
 	fid: number,
 	keyHex: string,
 ): Promise<boolean | null> => {
-	try {
-		const events = await snapOnChainSigners(fid);
-		const key = keyHex.toLowerCase();
-		let latest: string | undefined;
-		for (const event of events) {
-			if (event.signerEventBody?.key?.toLowerCase() === key) {
-				latest = event.signerEventBody.eventType;
-			}
-		}
-		if (latest === undefined) return false;
-		return latest === "SIGNER_EVENT_TYPE_ADD";
-	} catch {
-		return null;
-	}
+	const state = await signerEventState(fid, keyHex);
+	return state === null ? null : state === "SIGNER_EVENT_TYPE_ADD";
 };
 
 // The gateway's HTTP API is JSON-only and snapchain's canonical serialization
@@ -127,15 +175,26 @@ export const gateFromDisk = async (
 			);
 		}
 
-		// 3. sanity: our fid, mainnet, CAST_ADD
+		// 3. sanity: our fid, mainnet, CAST_ADD — and the backup IS the gated
+		// cast. Without the fid check a backup holding another account's data,
+		// signed by a key registered to that account, could be planted under
+		// one of our hashes and pass every later step.
 		checks.fid_network_type =
 			json.data?.type === "MESSAGE_TYPE_CAST_ADD" &&
-			json.data?.network === "FARCASTER_NETWORK_MAINNET";
+			json.data?.network === "FARCASTER_NETWORK_MAINNET" &&
+			json.data?.fid === ARCHIVER_FID;
 		if (!checks.fid_network_type) {
 			return failed(
 				normalized,
 				checks,
-				`unexpected message type/network: ${json.data?.type} ${json.data?.network}`,
+				`unexpected message type/network/fid: ${json.data?.type} ${json.data?.network} fid ${json.data?.fid}`,
+			);
+		}
+		if (normalizeHash(json.hash ?? "") !== normalized) {
+			return failed(
+				normalized,
+				checks,
+				"backup holds another cast: its own hash is not the gated hash",
 			);
 		}
 
@@ -149,21 +208,22 @@ export const gateFromDisk = async (
 			return failed(normalized, checks, "sha256(.bin) != manifest data_sha256");
 		}
 
-		// 5. provenance: signer key registered to the fid (KeyRegistry)
-		const registered = await signerRegistered(json.data.fid, json.signer ?? "");
+		// 5. provenance: the signer key is registered to the fid (KeyRegistry)
+		const registered = await signerRegistered(ARCHIVER_FID, json.signer ?? "");
 		checks.signer_registered = registered;
-		let level: VerifyLevel = "hash+sig";
-		if (registered === true) {
-			level = "hash+sig+signer";
-		} else if (registered === false) {
+		if (registered !== true) {
+			// Every step fails closed (PLAN). An unreachable registry used to
+			// pass here at hash+sig, and silently: a cast could then be deleted
+			// behind a backup whose signer was never checked.
 			return failed(
 				normalized,
 				checks,
-				"signer key not registered to fid (latest KeyRegistry event is not ADD)",
+				registered === null
+					? "signer registry unreachable — cannot verify that the backup's signer is registered to the fid"
+					: "signer key not registered to fid (latest KeyRegistry event is not ADD)",
 			);
 		}
-		// registered === null → gateway unavailable: degraded to hash+sig, pass loudly
-
+		const level: VerifyLevel = "hash+sig+signer";
 		// 6. second source: text agrees with the local archive copy (informational)
 		const data = await ctx.data.getCastData(normalized);
 		if (data !== undefined) {

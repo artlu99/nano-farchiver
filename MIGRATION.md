@@ -148,6 +148,11 @@ product:
 2. **Per active fid** (from `fids/*.json`, staggered):
    - `fetchFeeds` — existing `paginateFeedResponse` with the `hasCastInDb`
      short-circuit against the index (steady state: 1–3 pages). Budget: N pages.
+     The short-circuit is trusted only once a walk has reached the end of the
+     feed (settings row `feed_walk_<feed>:<fid>`); a walk that a failing page
+     cut short is remembered as `truncated` and the next one goes to the end —
+     otherwise the first page, archived by the cut-short walk, would stop every
+     later walk for good.
    - **Continue or start**: if `meta/cursor/<fid>.json` exists, resume from it
      (cursor mode ignores the short-circuit until caught up); delete the cursor
      when the feed is exhausted.
@@ -204,23 +209,35 @@ Self-heal from `backups/` stays a step in the run, parameterized per fid
 
 ```
 POST /runs          → 200 {queued:true,result} | 409 {queued:false,reason:"busy"}
+                    | 501 {queued:false,reason:"executor-disabled"} unless ENABLE_TICKS=1
 POST /runs/request  → 200 {requested:true} — inverted lockfile (meta/run-request marker)
 GET  /runs/status   → 200 {running, stale, takenAt, cursorOffset, progress}
 GET  /health        → 200 {status:"ok"}
 ```
 
 No auth, no signatures. Rationale: the endpoints are read-only in effect (a run is
-bounded/idempotent). `web` reaches the archiver server-side through the `ARCHIVER`
-service binding (never exposed to the browser). If a private deployment ever needs
-auth, a shared-token header is a two-line addition — deliberately out of scope now.
+bounded/idempotent) — and the one that is not, `POST /runs`, is switched off: it
+executes a tick only with the Worker var `ENABLE_TICKS=1`. Without it the endpoint
+answers 501 and never touches the bucket lock the production poller honours — once
+DEPLOYED: the worker must be redeployed (`bun run archiver:deploy`) together with any
+change to the lock, because until then the old deployment still writes `meta/lock`
+in its own format. A tick
+cut off at the Workers Free CPU limit runs no cleanup, and the lock it had already
+taken would refuse the poller until it expired. `web` reaches the archiver
+server-side through the `ARCHIVER` service binding (never exposed to the browser).
+If a private deployment ever needs auth, a shared-token header is a two-line
+addition — deliberately out of scope now.
 
 Single writer across executors: every writer — the archiver Worker (`POST /runs`),
 the server poller (`scripts/poll-run-request.ts`) and the manual commands (`bun run
 doIt`, `purge run`) — holds the same bucket lock through `withRunLock`
-(`meta/lock`, `src/lib/runLock.ts`): a create-only acquire, renewal after half the
-TTL for runs that last that long, a 30-minute takeover of a crashed run's lock, and
-a release fenced by a conditional refresh. Ownership is the lock's `id` — re-read
-after any 412, because a retried PUT can answer 412 against its own object. A busy
+(`meta/lock`, `src/lib/runLock.ts`): a create-only acquire, renewal every sixth of the
+lease, a five-minute lease (`LOCK_TTL_MS`) after which a crashed run's lock is taken
+over. Releasing is a conditional write too: the lock object is marked released and
+never deleted — a retried DELETE could erase a lock the next executor has just
+acquired. A holder that cannot get a renewal through for a whole lease fences itself
+off. Ownership is the lock's `id` — re-read after any 412, because a retried PUT can
+answer 412 against its own object. A busy
 executor is refused, never queued. `running` in the status is derived from that
 lock, with the run's own progress snapshot as a heartbeat (manual runs publish one
 too): a held lock whose run has gone quiet for 10 minutes is reported `stale`.

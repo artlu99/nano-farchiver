@@ -11,7 +11,7 @@
  */
 import { Database } from "bun:sqlite";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { Cast } from "@neynar/nodejs-sdk/build/api";
 import { mapWithConcurrency } from "../src/lib/concurrency";
 import { ARCHIVER_FID } from "../src/lib/config";
@@ -271,6 +271,16 @@ const walkFiles = (dir: string): string[] => {
 	return files;
 };
 
+/**
+ * backups/ minus the manifest's cross-process lock and its temp file
+ * (src/lib/backup.ts). Either exists only while a writer runs — or after one
+ * was killed. They are not backup data: never uploaded, never counted.
+ */
+const walkBackups = (): string[] =>
+	walkFiles("backups").filter(
+		(path) => !/^manifest\.jsonl\.(\d+\.tmp|lock)$/.test(basename(path)),
+	);
+
 if (want("out") && existsSync("out")) {
 	for (const path of walkFiles("out")) {
 		const key = `out/${path.slice("out/".length)}`;
@@ -283,7 +293,7 @@ if (want("out") && existsSync("out")) {
 }
 
 if (want("backups") && existsSync("backups")) {
-	for (const path of walkFiles("backups")) {
+	for (const path of walkBackups()) {
 		const key = `backups/${path.slice("backups/".length)}`;
 		tasks.push({
 			key,
@@ -418,7 +428,7 @@ const expectedCounts: Record<string, number> = {
 	fids: 1,
 	config: existsSync("db/textfilters.jsonl") ? 1 : 0,
 	out: existsSync("out") ? walkFiles("out").length : 0,
-	backups: existsSync("backups") ? walkFiles("backups").length : 0,
+	backups: existsSync("backups") ? walkBackups().length : 0,
 	index: 1,
 };
 const sectionsToCheck =

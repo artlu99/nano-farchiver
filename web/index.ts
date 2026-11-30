@@ -6,6 +6,7 @@ import {
 	browsePreviewHtml,
 	browseRootHtml,
 	browseUserHtml,
+	GATED_PAGE_CACHE,
 	listUserFiles,
 	listUsernames,
 	notFoundHtml,
@@ -17,7 +18,7 @@ import { installFacilitatorFetch } from "./facilitator-fetch";
 import { statsFromIndex } from "./page";
 import { spamThresholdFromQuery } from "./spam-threshold";
 import { timelineHtml } from "./timeline";
-import { getGate, type Gate } from "./x402";
+import { type Gate, getGate } from "./x402";
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -103,9 +104,10 @@ app.post("/doIt", async (c) => {
 
 /** GET /runs/status — proxy to the archiver worker, which owns run state
  *  (lock + progress + cursor). Unwraps `progress` for the landing page's
- *  flat contract; the archiver's `running` — a fresh lock OR fresh progress
- *  — wins over the progress object's own flag, so a crashed run can't leave
- *  the badge stuck on "running" (the lock expires, stale progress ages out).
+ *  flat contract; the archiver's `running` — a fresh lock, with the run's own
+ *  progress as its heartbeat — wins over the progress object's own flag, so a
+ *  crashed run can't leave the badge stuck on "running" (the lock expires,
+ *  stale progress ages out), and its `stale` is passed through as is.
  *  The landing page polls this every 3 s, so failures degrade silently to
  *  idle rather than spamming the error log. */
 app.get("/runs/status", async (c) => {
@@ -176,7 +178,7 @@ app.get("/browse/:username/:filename", async (c) => {
 	// the fetch used another, serving gated files without payment.
 	const username = browseSegment(c.req.param("username"));
 	const filename = browseSegment(c.req.param("filename"));
-	if (!username || !filename || !filename.endsWith(".md")) return notFoundHtml();
+	if (!username || !filename?.endsWith(".md")) return notFoundHtml();
 
 	const store = getStore(env);
 	const obj = await store.get(`out/${username}/${filename}`);
@@ -186,6 +188,9 @@ app.get("/browse/:username/:filename", async (c) => {
 	// The gate decision is a plain comparison on the validated username.
 	const isGated = username === gatedUsername(env);
 	if (!isGated) return browseFileHtml(markdown, username, filename);
+	// Everything from here on is one visitor's answer (a preview, a 402, or
+	// a page this request paid for): never cacheable.
+	const gatedPage = GATED_PAGE_CACHE;
 
 	const wantsPay = c.req.query("pay") === "1";
 	const paymentHeader =
@@ -206,14 +211,20 @@ app.get("/browse/:username/:filename", async (c) => {
 		);
 		return wantsPay || paymentHeader
 			? c.text("payment verification unavailable — try again", 503)
-			: browsePreviewHtml(markdown, username, filename, PREVIEW_LENGTH);
+			: browsePreviewHtml(
+					markdown,
+					username,
+					filename,
+					PREVIEW_LENGTH,
+					gatedPage,
+				);
 	}
 
 	// allowlist fast path: verify the payer and serve free
 	if (paymentHeader && gate.allowlist.size > 0) {
 		const payer = await gate.verifyPayer(c);
 		if (payer && gate.allowlist.has(payer.toLowerCase())) {
-			return browseFileHtml(markdown, username, filename);
+			return browseFileHtml(markdown, username, filename, gatedPage);
 		}
 	}
 
@@ -223,14 +234,28 @@ app.get("/browse/:username/:filename", async (c) => {
 				"[x402] payment present but X402_API_KEY unset — facilitator verify will 401",
 			);
 		}
-		const gateResult = await gate.gate(c, () =>
-			browseFileHtml(markdown, username, filename),
-		);
-		if (gateResult instanceof Response) return gateResult;
-		return notFoundHtml();
+		// The gate's answer is the response: the page (settled), the paywall
+		// (402), or the 402 of a payment that verified but did not settle.
+		try {
+			return await gate.gate(c, () =>
+				browseFileHtml(markdown, username, filename, gatedPage),
+			);
+		} catch (error) {
+			console.error(
+				"[x402] gate error:",
+				error instanceof Error ? error.message : error,
+			);
+			return c.text("payment verification unavailable — try again", 503);
+		}
 	}
 
-	return browsePreviewHtml(markdown, username, filename, PREVIEW_LENGTH);
+	return browsePreviewHtml(
+		markdown,
+		username,
+		filename,
+		PREVIEW_LENGTH,
+		gatedPage,
+	);
 });
 
 // informational: resolve a cast hash to its rendered filename

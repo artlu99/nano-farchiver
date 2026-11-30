@@ -24,7 +24,8 @@ import {
  *   - `<img src="https://…" [height="N"] [width="N"] alt="…">` — embed
  *     previews, channel icons, avatars (src/lib/markdown.ts). Matched
  *     strictly: an alt containing `"` or `<>` breaks the shape and the
- *     whole tag is shown as text instead of trusted.
+ *     whole tag is shown as text instead of trusted — judged per tag, since
+ *     the parser hands over whole blocks (see safeHtml).
  *   - http(s) and relative (archive-internal) links and images.
  * Everything else is escaped, never dropped, so nothing is silently lost.
  */
@@ -43,13 +44,32 @@ const safeHref = (href: string | null): string | null => {
 	}
 };
 
+/**
+ * Untrusted raw HTML, escaped — except the archive's own <img>, judged ONE
+ * TAG AT A TIME. The Markdown parser hands over whole blocks, and in the
+ * archive's own layout an avatar line is followed directly by `---`, which
+ * makes the two one block: judged as a whole, that block failed the image
+ * check and every user page showed its avatar as raw text. Per tag the
+ * guarantee is the same as before — every other tag is escaped, so no
+ * raw-text element (script, style, textarea, title) is ever open for an
+ * image to break out of — and an image that does not match the archive's
+ * exact shape exactly is escaped with the rest.
+ */
+const safeHtml = (text: string): string =>
+	text
+		.split(/(<[^>]*>)/)
+		.map((part) => (ARCHIVE_IMG.test(part) ? part : escapeHtml(part)))
+		.join("");
+
 const archiveMarked = new Marked({
 	renderer: {
 		html({ text }: Tokens.HTML | Tokens.Tag): string {
-			return ARCHIVE_IMG.test(text) ? text : escapeHtml(text);
+			return safeHtml(text);
 		},
 		link({ href, title, text, tokens, autolink }: Tokens.Link): string {
-			const inner = autolink ? escapeHtml(text) : this.parser.parseInline(tokens);
+			const inner = autolink
+				? escapeHtml(text)
+				: this.parser.parseInline(tokens);
 			const safe = safeHref(href);
 			if (safe === null) return inner;
 			const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
@@ -137,11 +157,20 @@ export const browseUserHtml = (username: string, files: string[]): Response => {
 	return renderPage({ title: username, bodyHtml: body });
 };
 
+/**
+ * Cache policy for everything served below the paywall (preview, paid page):
+ * one visitor's answer is not the next one's. A paid page is a 200 for the
+ * same URL an unpaid visitor requests, so a cache that stored it would hand
+ * the paid content to whoever asked next.
+ */
+export const GATED_PAGE_CACHE = "private, no-store";
+
 /** Markdown file → HTML page (frontmatter table + marked body). */
 export const browseFileHtml = (
 	markdown: string,
 	username: string,
 	filename: string,
+	cacheControl?: string,
 ): Response => {
 	const { frontmatter, body } = parseFrontmatter(markdown);
 	const title = filename.replace(/\.md$/, "");
@@ -156,7 +185,11 @@ export const browseFileHtml = (
 		}
 		html += `</dl>`;
 	}
-	return renderPage({ title, bodyHtml: html });
+	return renderPage({
+		title,
+		bodyHtml: html,
+		...(cacheControl ? { cacheControl } : {}),
+	});
 };
 
 /** Truncated preview + x402 pay link (pre-paywall state of a gated file). */
@@ -165,6 +198,7 @@ export const browsePreviewHtml = (
 	username: string,
 	filename: string,
 	previewLength: number,
+	cacheControl?: string,
 ): Response => {
 	const { frontmatter, body } = parseFrontmatter(markdown);
 	const castText = extractCastText(body);
@@ -184,7 +218,11 @@ export const browsePreviewHtml = (
 			)
 			.join("")}</dl>`;
 	}
-	return renderPage({ title: filename.replace(/\.md$/, ""), bodyHtml: html });
+	return renderPage({
+		title: filename.replace(/\.md$/, ""),
+		bodyHtml: html,
+		...(cacheControl ? { cacheControl } : {}),
+	});
 };
 
 export const notFoundHtml = (): Response =>

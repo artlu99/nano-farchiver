@@ -60,6 +60,15 @@ export interface ArchiveData {
 	 * Tombstoned casts are never resurrected.
 	 */
 	tagCasts(casts: Cast[]): Promise<void>;
+	/**
+	 * Overwrite a cast's archived copy — object AND index entry — with `cast`,
+	 * whatever is there. tagCasts never touches a cast the index already has,
+	 * which is right for everything but this: a cast the archive holds only
+	 * as the minimal object self-heal built from a backup, or as an index
+	 * entry whose object is gone, must be replaced once upstream delivers the
+	 * real cast. The reply count is kept.
+	 */
+	replaceCast(cast: Cast): Promise<void>;
 	getUser(fid: number): Promise<User | undefined>;
 	listUserFids(): Promise<number[]>;
 

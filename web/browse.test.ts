@@ -12,7 +12,7 @@ describe("renderMarkdown — untrusted markup escaped, archive markup kept", () 
 		);
 		expect(html).not.toContain("<script");
 		expect(html).not.toContain("<img src=x");
-		expect(html).not.toContain("<a href=\"javascript:");
+		expect(html).not.toContain('<a href="javascript:');
 		expect(html).toContain("&lt;script&gt;");
 		expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
 	});
@@ -31,7 +31,7 @@ describe("renderMarkdown — untrusted markup escaped, archive markup kept", () 
 		const quoted = `<img src="https://example.com/p.png" alt="He said "hi"" />`;
 		for (const tag of [injected, quoted]) {
 			const html = renderMarkdown(tag);
-			expect(html).not.toContain("<img src=\"https://example.com/p.png\"");
+			expect(html).not.toContain('<img src="https://example.com/p.png"');
 			expect(html).toContain("&lt;img");
 		}
 		expect(renderMarkdown(injected)).not.toContain("<img");
@@ -59,9 +59,9 @@ describe("renderMarkdown — untrusted markup escaped, archive markup kept", () 
 		expect(renderMarkdown(`[u](../_users_/artlu.md)`)).toContain(
 			`<a href="../_users_/artlu.md">u</a>`,
 		);
-		expect(renderMarkdown(`![embedded image](https://example.com/y.png)`)).toContain(
-			`<img src="https://example.com/y.png" alt="embedded image">`,
-		);
+		expect(
+			renderMarkdown(`![embedded image](https://example.com/y.png)`),
+		).toContain(`<img src="https://example.com/y.png" alt="embedded image">`);
 		expect(renderMarkdown(`<https://example.com>`)).toContain(
 			`href="https://example.com"`,
 		);
@@ -71,5 +71,57 @@ describe("renderMarkdown — untrusted markup escaped, archive markup kept", () 
 		const html = renderMarkdown(`hello **world**\n\n> quote: [@a](../a/x.md)`);
 		expect(html).toContain("<strong>world</strong>");
 		expect(html).toContain("<blockquote>");
+	});
+
+	test("the archive's own layout keeps its images: an avatar line followed directly by `---` is one HTML block", async () => {
+		// every _users_ page is shaped like this (the image line, then the
+		// frontmatter rule with no blank line between): judged as a whole, the
+		// block failed the image check and the avatar showed as raw text
+		const userPage = [
+			"username: joysender",
+			"fid: 2726056",
+			"",
+			'<img src="https://i.imgur.com/2oKIQwVh.jpg" height="100" width="100" alt="JoySender" />',
+			"---",
+			"bio: Sharing gifts and joy — just tag me",
+		].join("\n");
+		const html = renderMarkdown(userPage);
+		expect(html).toContain(
+			'<img src="https://i.imgur.com/2oKIQwVh.jpg" height="100" width="100" alt="JoySender" />',
+		);
+		expect(html).not.toContain("&lt;img");
+	});
+
+	test.each([
+		// [markup, how many live <img> the page may contain]
+		// the archive's own image, next to one that is not
+		[
+			'<img src="https://ok.example/a.png" height="100" width="100" alt="ok" />\n<img src=x onerror="alert(1)">',
+			1,
+		],
+		// the archive's own image, followed by a script in the same block
+		[
+			'<img src="https://ok.example/a.png" height="100" width="100" alt="ok" />\n<script>alert(1)</script>',
+			1,
+		],
+		// the archive's shape with an extra attribute slipped in
+		[
+			'<img src="https://ok.example/a.png" height="100" width="100" alt="ok" onerror="alert(1)" />',
+			0,
+		],
+		// a `>` inside a quoted value
+		['<img src="https://ok.example/a>b.png" onerror="alert(1)" />', 0],
+		// an image inside what looks like a raw-text element (the element itself is escaped)
+		[
+			'<style>\n<img src="https://ok.example/a.png" height="1" width="1" alt="a" />\n</style>',
+			1,
+		],
+	])("judged per tag, nothing else gets through: %j", async (markup, live) => {
+		const html = renderMarkdown(markup);
+		// every other tag is escaped — no live script, style, or handler anywhere
+		expect(html).not.toContain("<script");
+		expect(html).not.toContain("<style");
+		expect(html).not.toMatch(/onerror="alert/);
+		expect((html.match(/<img /g) ?? []).length).toBe(live);
 	});
 });

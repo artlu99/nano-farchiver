@@ -1,8 +1,10 @@
 {
 	// Archiver worker: executes archive runs on Cloudflare.
-	//   POST /runs        202 {queued} — enqueue + run one bounded tick (async)
-	//   GET  /runs/status {running, cursor, failures…}
-	//   scheduled (cron)  — runs a tick automatically
+	//   POST /runs         200 {queued:true,result} — one bounded tick, only with the
+	//                      Worker var ENABLE_TICKS=1; otherwise 501 {queued:false}
+	//   POST /runs/request {requested:true} — sets the marker the server poller consumes
+	//   GET  /runs/status  {running, stale, takenAt, cursorOffset, progress}
+	//   scheduled          — a tick too, under the same var; no trigger is configured
 	// Deploy:  bun run archiver:deploy
 	// Secrets: bunx wrangler secret put S3_ACCESS_KEY_ID --config archiver/wrangler.jsonc
 	//          (same for S3_SECRET_ACCESS_KEY)
@@ -12,6 +14,9 @@
 	"compatibility_flags": ["nodejs_compat"],
 	// NOTE: no Workers cron trigger — execution runs on the server's cron
 	// (hourly marker + minute poller); Workers Free cannot execute ticks.
+	// POST /runs and the scheduled handler execute nothing unless the Worker
+	// var ENABLE_TICKS=1 is set: a tick cut off at the CPU limit would leave
+	// the bucket lock behind, refusing the server poller until it expires.
 	"alias": {
 		// bun:sqlite exists only in the Bun runtime; the Worker never executes
 		// it (all worker paths pass an explicit RunContext) — this stub keeps

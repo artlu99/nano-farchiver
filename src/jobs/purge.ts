@@ -1,3 +1,4 @@
+import { rmSync } from "node:fs";
 import {
 	FarcasterNetwork,
 	hexStringToBytes,
@@ -15,29 +16,38 @@ import {
 } from "../ctx";
 import type { ReactionEntry } from "../data/types";
 import {
+	backupBinPath,
+	backupJsonPath,
 	backupMessage,
 	checkpoint,
+	hasBackupFiles,
 	type ManifestEntry,
 	publishManifestBestEffort,
 	readBackupFiles,
 	readManifest,
 	recordVerification,
+	syncOffsite,
 } from "../lib/backup";
 import { ARCHIVER_FID, getPolicy } from "../lib/config";
 import { normalizeHash, strip0x } from "../lib/helpers";
+import { EXIT_LOCK_BUSY, lockedCommand } from "../lib/lockedCommand";
 import { castExistsUpstream } from "../lib/neynar";
 import type { SnapMessage } from "../lib/snapchain";
 import {
 	snapCastById,
 	snapCastsByFid,
 	snapHasReaction,
-	snapOnChainSigners,
 	snapReactionsByFid,
 	snapSubmitMessage,
 } from "../lib/snapchain";
-import { EXIT_LOCK_BUSY, lockedCommand } from "../lib/lockedCommand";
+import {
+	checkpointMatchesManifest,
+	type GateResult,
+	gateFromDisk,
+	SIGNER_EVENT_NONE,
+	signerEventState,
+} from "../lib/verify";
 import type { ArchiveStore } from "../store/types";
-import { type GateResult, checkpointMatchesManifest, gateFromDisk } from "../lib/verify";
 import { markCastsDeleted } from "./read";
 
 const FARCASTER_EPOCH_S = 1609459200;
@@ -116,6 +126,20 @@ export const refreshSelfReactions = async (
 export const fetchLiveCasts = async (): Promise<SnapMessage[]> =>
 	snapCastsByFid(ARCHIVER_FID);
 
+/**
+ * "Is there a readable backup on disk?" for callers that only ask. A damaged
+ * pair (a .json that is truncated or does not parse) is "no" — the gate then
+ * names the failure for that one cast — instead of the throw that used to
+ * abort the whole run at candidate selection, before anything was reported.
+ */
+const backedUpOnDisk = (hash: string): boolean => {
+	try {
+		return readBackupFiles(hash) !== null;
+	} catch {
+		return false;
+	}
+};
+
 export const computeCandidates = async (
 	live: SnapMessage[],
 	reactions: ReactionSets,
@@ -144,7 +168,7 @@ export const computeCandidates = async (
 				: "",
 			age_days: Math.floor(age),
 			text_preview: (msg.data.castAddBody?.text ?? "").slice(0, 120),
-			backed_up: readBackupFiles(hash) !== null,
+			backed_up: backedUpOnDisk(hash),
 		});
 	}
 	return { candidates, liveHashes };
@@ -192,13 +216,16 @@ const deleteBlocked = async (
  * to re-submit on a bare "backup files exist" check, before the signer
  * doctor and checkpoint gate had run. In a dry-run nothing is submitted and
  * nothing is released.
+ *
+ * `failed` counts resumed deletes that did not happen in a live run (the
+ * gate, or the submit): they are failures of this run like any other.
  */
 export const applyResumeRules = async (
 	liveMsgs: SnapMessage[],
 	reactions: ReactionSets,
 	runLive: boolean,
 	ctx: RunContext = defaultRunContext(),
-): Promise<{ finished: number; released: number }> => {
+): Promise<{ finished: number; released: number; failed: number }> => {
 	const liveByHash = new Map(
 		liveMsgs.map((msg) => [normalizeHash(msg.hash ?? ""), msg]),
 	);
@@ -207,6 +234,7 @@ export const applyResumeRules = async (
 	);
 	let finished = 0;
 	let released = 0;
+	let failed = 0;
 	for (const { hash } of tombstoned) {
 		const normalized = normalizeHash(hash);
 		const msg = liveByHash.get(normalized);
@@ -231,6 +259,7 @@ export const applyResumeRules = async (
 		}
 		const gate = await gateFromDisk(normalized, ctx);
 		if (!gate.ok) {
+			failed += 1;
 			console.error(
 				`resume: gate FAILED for ${normalized}: ${gate.error} — no delete`,
 			);
@@ -244,6 +273,7 @@ export const applyResumeRules = async (
 		try {
 			await submitRemove(normalized);
 		} catch (error) {
+			failed += 1;
 			console.error(
 				`resume: submit error for ${normalized}: ${error instanceof Error ? error.message : String(error)}`,
 			);
@@ -252,7 +282,7 @@ export const applyResumeRules = async (
 		console.log(`resume: re-submitted delete for ${normalized}`);
 		finished += 1;
 	}
-	return { finished, released };
+	return { finished, released, failed };
 };
 
 export const signerDoctor = async (): Promise<{
@@ -265,22 +295,27 @@ export const signerDoctor = async (): Promise<{
 		const keyResult = await signer.getSignerKey();
 		if (keyResult.isErr()) return { ok: false, error: keyResult.error.message };
 		const pubkey = Buffer.from(keyResult.value).toString("hex");
-		const events = await snapOnChainSigners(ARCHIVER_FID);
-		let latest: string | undefined;
-		for (const event of events) {
-			if (event.signerEventBody?.key?.toLowerCase() === pubkey) {
-				latest = event.signerEventBody.eventType;
-			}
-		}
-		if (latest === undefined) {
+		// The gate's own lookup (src/lib/verify.ts), key spelling included.
+		// The two used to compare the registry against different spellings —
+		// bare hex here, 0x-prefixed there — so no key could satisfy both.
+		const state = await signerEventState(ARCHIVER_FID, pubkey);
+		if (state === null) {
 			return {
 				ok: false,
 				pubkey,
-				error: "signer key not registered to this fid",
+				error:
+					"signer registry unreachable — cannot confirm the key is registered to this fid",
 			};
 		}
-		if (latest !== "SIGNER_EVENT_TYPE_ADD") {
-			return { ok: false, pubkey, error: `signer key state is ${latest}` };
+		if (state !== "SIGNER_EVENT_TYPE_ADD") {
+			return {
+				ok: false,
+				pubkey,
+				error:
+					state === SIGNER_EVENT_NONE
+						? "signer key not registered to this fid"
+						: `signer key state is ${state}`,
+			};
 		}
 		return { ok: true, pubkey };
 	} catch (error) {
@@ -329,7 +364,9 @@ export const likeCast = async (hash: string): Promise<void> => {
 	await snapSubmitMessage(await buildLikeBytes(hash));
 };
 
-const ensureLivePreconditions = async (): Promise<void> => {
+const ensureLivePreconditions = async (
+	sync: () => Promise<string> = syncOffsite,
+): Promise<void> => {
 	const doctor = await signerDoctor();
 	if (!doctor.ok) {
 		throw new Error(`signer doctor failed: ${doctor.error}`);
@@ -337,7 +374,7 @@ const ensureLivePreconditions = async (): Promise<void> => {
 	console.log(`signer doctor: ok (${doctor.pubkey})`);
 	const gating = process.env.PURGE_REQUIRE_CHECKPOINT !== "0";
 	try {
-		const done = await checkpoint();
+		const done = await checkpoint(sync);
 		console.log(
 			`checkpoint: synced offsite via ${done.via} (${done.count} entries)`,
 		);
@@ -356,10 +393,18 @@ const ensureLivePreconditions = async (): Promise<void> => {
 	}
 };
 
-const submitDelete = async (hash: string): Promise<void> => {
-	// Tombstone BEFORE submit — always. Crash-after-tombstone is resolved by
-	// the finish resume rule; a crash the other way around would re-delete.
-	await markCastsDeleted([hash], "self-purge (not liked by owner)");
+const submitDelete = async (hash: string, ctx: RunContext): Promise<void> => {
+	// Tombstone BEFORE submit — always, and in the run's own store: the
+	// resume rules, the self-heal and the ledger read it back from there.
+	// This used to fall back to the default context, so a run against the
+	// bucket wrote its tombstone into the local SQLite file, where nothing
+	// that reads the archive ever saw it.
+	await markCastsDeleted(
+		[hash],
+		"self-purge (not liked by owner)",
+		Date.now(),
+		ctx,
+	);
 	await submitRemove(hash);
 };
 
@@ -391,6 +436,64 @@ const confirmGone = async (hash: string, ctx: RunContext): Promise<boolean> => {
 };
 
 /**
+ * A candidate the gateway lists but cannot fetch by id. Only a second
+ * source that agrees makes it "gone"; that the second source still has it,
+ * or cannot be asked, is a failure of this run — it used to be logged as
+ * "gone upstream" and skipped.
+ */
+const notFetchable = async (
+	hash: string,
+	live: boolean,
+	ctx: RunContext,
+): Promise<"gone" | "failed"> => {
+	const second = await castExistsUpstream(hash);
+	if (second === true) {
+		console.error(
+			`listed but not fetchable by id — the second source still has it: ${hash} — not backed up, retried next run`,
+		);
+		return "failed";
+	}
+	if (second !== false) {
+		console.error(
+			`listed but not fetchable by id — the second source is unreachable: ${hash} — not backed up, retried next run`,
+		);
+		return "failed";
+	}
+	if (!live) {
+		console.log(`gone upstream: ${hash} — skipping`);
+		return "gone";
+	}
+	// Both sources say gone. The tombstone is the only record of it.
+	await markCastsDeleted([hash], "not found upstream", Date.now(), ctx);
+	console.log(`gone upstream (tombstoned): ${hash} — skipping`);
+	return "gone";
+};
+
+/**
+ * Make room to back a cast up again. backupMessage leaves an existing pair
+ * alone, so for a damaged pair "back up now" was a no-op: every run failed
+ * that cast until someone deleted the two files by hand. The new pair is
+ * gated from disk afterwards — and the gate checks the signature over the
+ * cast's own hash — so replacing the files cannot let a wrong backup
+ * through. Only a live run touches the files; a dry-run reports.
+ */
+const discardDamagedBackup = (hash: string, live: boolean): void => {
+	if (!hasBackupFiles(hash)) return;
+	const stem = strip0x(normalizeHash(hash));
+	if (!live) {
+		console.log(
+			`the backup of ${hash} is damaged — a live run would back it up again (backups/${stem}.bin and .json)`,
+		);
+		return;
+	}
+	console.error(
+		`the backup of ${hash} is damaged — replacing backups/${stem}.bin and .json`,
+	);
+	rmSync(backupBinPath(hash), { force: true });
+	rmSync(backupJsonPath(hash), { force: true });
+};
+
+/**
  * A candidate may only be deleted behind a backup that passes the gate FROM
  * DISK. An unbacked candidate is backed up now from the live message and
  * re-gated; a failed gate means no delete. The gate result is recorded on
@@ -406,18 +509,16 @@ const ensureBackedUp = async (
 	if (!gate.ok) {
 		// No valid backup: back up now from the live message, then gate again.
 		const raw = await snapCastById(ARCHIVER_FID, candidate.hash);
-		if (!raw) {
-			const gone = live && (await confirmGone(candidate.hash, ctx));
-			console.log(
-				`gone upstream${gone ? " (tombstoned)" : ""}: ${candidate.hash} — skipping`,
-			);
-			return "gone";
-		}
+		if (!raw) return notFetchable(candidate.hash, live, ctx);
+		discardDamagedBackup(candidate.hash, live);
 		backupMessage(raw);
 		gate = await gateFromDisk(candidate.hash, ctx);
 		if (!gate.ok) {
 			console.error(
 				`gate FAILED for ${candidate.hash}: ${gate.error} — no delete`,
+			);
+			console.error(
+				`the backup of ${candidate.hash} written from the gateway does not pass the gate either — no delete`,
 			);
 			return "failed";
 		}
@@ -433,6 +534,8 @@ export const purgeRun = async (options: {
 	ctx?: RunContext;
 	/** Status lines for a run that publishes one (the CLI); counts only — never a cast. */
 	onLine?: (text: string) => void;
+	/** The offsite sync behind the checkpoint gate. Tests inject one; nothing else should. */
+	sync?: () => Promise<string>;
 }): Promise<RunResult> => {
 	const { live, batchN } = options;
 	const ctx = options.ctx ?? defaultRunContext();
@@ -450,11 +553,11 @@ export const purgeRun = async (options: {
 	);
 
 	// Preflight containment: candidates ⊆ live ⊆ archive. castsByFid can list
-	// phantom hashes (shard replica lag). A drifted hash that castById can't
-	// find is asked of the second source before anyone is believed: still
+	// phantom hashes (shard replica lag). A hash the archive lacks and castById
+	// cannot find is asked of the second source before anyone is believed: still
 	// live ⇒ real drift (abort); gone twice ⇒ tombstoned, in live runs only;
-	// neither ⇒ ignored. Never tombstoned on one endpoint's word — for an
-	// unarchived cast that would keep it from ever being archived, and
+	// neither ⇒ left alone this run. Never tombstoned on one endpoint's word —
+	// for an unarchived cast that would keep it from ever being archived, and
 	// nothing releases a "not found upstream" tombstone.
 	const drift: string[] = [];
 	for (const hash of liveHashes) {
@@ -463,6 +566,11 @@ export const purgeRun = async (options: {
 	// A hash the preflight just tombstoned (confirmed gone) is no longer a
 	// delete candidate; candidates were computed before the preflight ran.
 	const goneInPreflight = new Set<string>();
+	// Listed, not archived, and neither source can say whether it is live: not
+	// this run's to delete (PLAN: a transport error is a FAIL, never evidence).
+	// It used to stay in the batch, so a backed-up one went through the whole
+	// delete ladder on no evidence at all.
+	const unresolved = new Set<string>();
 	const realDrift: string[] = [];
 	for (const hash of drift) {
 		if (await snapCastById(ARCHIVER_FID, hash)) {
@@ -475,7 +583,10 @@ export const purgeRun = async (options: {
 			continue;
 		}
 		if (exists !== false) {
-			console.log(`preflight: phantom hash ${hash} unresolved — ignoring`);
+			unresolved.add(normalizeHash(hash));
+			console.log(
+				`preflight: ${hash} is listed but not archived, and neither source can place it — left alone this run`,
+			);
 			continue;
 		}
 		goneInPreflight.add(normalizeHash(hash));
@@ -483,7 +594,12 @@ export const purgeRun = async (options: {
 			console.log(`preflight: would tombstone phantom hash ${hash}`);
 			continue;
 		}
-		await markCastsDeleted([hash], "not found upstream (preflight)", Date.now(), ctx);
+		await markCastsDeleted(
+			[hash],
+			"not found upstream (preflight)",
+			Date.now(),
+			ctx,
+		);
 		console.log(`preflight: phantom hash tombstoned ${hash}`);
 	}
 	if (realDrift.length > 0) {
@@ -493,11 +609,18 @@ export const purgeRun = async (options: {
 	}
 
 	const cap = batchN ?? Number(process.env.PURGE_MAX_BATCH ?? 50);
-	const batch = candidates
-		.filter((candidate) => !goneInPreflight.has(candidate.hash))
-		.slice(0, cap);
+	// Oldest first (PLAN §3). The listing arrives newest-first, so without this
+	// sort the cap and `--live N` selected the NEWEST eligible casts.
+	const eligible = candidates
+		.filter(
+			(candidate) =>
+				!goneInPreflight.has(candidate.hash) && !unresolved.has(candidate.hash),
+		)
+		.sort((a, b) => Date.parse(a.ts_iso) - Date.parse(b.ts_iso) || 0);
+	const batch = eligible.slice(0, cap);
+	const leftOut = candidates.length - eligible.length;
 	console.log(
-		`candidates: ${candidates.length} (batch ${batch.length}${live ? ", LIVE" : ", dry-run"})`,
+		`candidates: ${candidates.length} (batch of ${batch.length}${leftOut > 0 ? `, ${leftOut} left out (gone or unresolved)` : ""}; ${live ? "LIVE" : "dry-run"}, oldest first`,
 	);
 	options.onLine?.(
 		`purge: ${candidates.length} candidate(s), batch of ${batch.length} (${live ? "LIVE" : "dry-run"})`,
@@ -523,18 +646,20 @@ export const purgeRun = async (options: {
 		else result.skipped += 1;
 	}
 
-	if (live) await ensureLivePreconditions();
-	if (live) options.onLine?.("purge: backups gated, signer and checkpoint verified");
+	if (live) await ensureLivePreconditions(options.sync);
+	if (live)
+		options.onLine?.("purge: backups gated, signer and checkpoint verified");
 
 	// Crash recovery — only after the preconditions. The resume path submits
 	// live CastRemoves; it used to run first, before the signer doctor and
 	// the checkpoint gate had said yes.
-	const { finished, released } = await applyResumeRules(
-		liveMsgs,
-		reactions,
-		live,
-		ctx,
-	);
+	const {
+		finished,
+		released,
+		failed: resumeFailed,
+	} = await applyResumeRules(liveMsgs, reactions, live, ctx);
+	// A resumed delete that did not happen failed like any other candidate.
+	result.failed += resumeFailed;
 
 	const delayMs = Number(process.env.PURGE_DELAY_MS ?? 1000);
 	for (const candidate of ready) {
@@ -559,7 +684,7 @@ export const purgeRun = async (options: {
 		}
 
 		try {
-			await submitDelete(candidate.hash);
+			await submitDelete(candidate.hash, ctx);
 			result.deleted += 1;
 			console.log(`deleted: ${candidate.hash}`);
 		} catch (error) {
@@ -595,7 +720,15 @@ export const backupAll = async (): Promise<{
 	for (const msg of live) {
 		const hash = normalizeHash(msg.hash ?? "");
 		try {
-			const existing = readBackupFiles(hash);
+			let existing: { bin: Uint8Array; json: SnapMessage } | null = null;
+			try {
+				existing = readBackupFiles(hash);
+			} catch {
+				// damaged: back it up again from the live message
+				console.error(`backup of ${hash} is damaged — replacing it`);
+				rmSync(backupBinPath(hash), { force: true });
+				rmSync(backupJsonPath(hash), { force: true });
+			}
 			if (!existing) {
 				backupMessage(msg);
 			}
@@ -652,7 +785,7 @@ export const verifyBackups = async (
 };
 
 // ---------------------------------------------------------------------------
-// Review-UI helpers (imported by server.ts)
+// Review-UI helpers (PLAN.md §5; nothing imports them yet — server.ts is gone)
 // ---------------------------------------------------------------------------
 
 export const candidatesForReview = async (
@@ -684,7 +817,7 @@ export const deletedLedger = async (
 			hash: row.hash,
 			deleted_at: row.deletedAt,
 			reason: row.reason,
-			backed_up: readBackupFiles(row.hash) !== null,
+			backed_up: backedUpOnDisk(row.hash),
 		})),
 		page,
 		total,
@@ -692,22 +825,34 @@ export const deletedLedger = async (
 	};
 };
 
-/** Live single-cast delete from the review UI: full gate, checkpoint, tombstone, submit. */
+/**
+ * Live single-cast delete for the review UI: the batch's ladder for one
+ * cast — back up, gate from disk, THEN the signer doctor and the checkpoint,
+ * so the checkpoint covers the backup this may create — tombstone, submit.
+ * An explicit delete skips the age and like checks on purpose.
+ */
 export const deleteOne = async (
 	hash: string,
 	ctx: RunContext = defaultRunContext(),
 ): Promise<void> => {
-	await ensureLivePreconditions();
 	const normalized = normalizeHash(hash);
 	const raw = await snapCastById(ARCHIVER_FID, normalized);
 	if (!raw) {
-		await confirmGone(normalized, ctx);
+		// Not fetchable by id: only a cast both sources say is gone is done.
+		// Anything else is "nothing happened", and the caller must hear that.
+		if (!(await confirmGone(normalized, ctx))) {
+			throw new Error(
+				`cast ${normalized} is not fetchable by id and not confirmed gone — nothing was done`,
+			);
+		}
 		return;
 	}
-	if (!readBackupFiles(normalized)) backupMessage(raw);
+	if (!backedUpOnDisk(normalized)) backupMessage(raw);
 	const gate = await gateFromDisk(normalized, ctx);
 	if (!gate.ok) throw new Error(`gate failed: ${gate.error}`);
-	await submitDelete(normalized);
+	recordVerification(normalized, verifiedFlags(gate));
+	await ensureLivePreconditions();
+	await submitDelete(normalized, ctx);
 };
 
 /** Verify+backup up to `limit` candidates (review UI "Backup+verify all"). */
@@ -729,10 +874,6 @@ export const verifyAll = async (
 	}
 	return { verified, remaining: Math.max(0, unbacked.length - limit), failed };
 };
-
-/** Live batch delete for the review UI (honors PURGE_MAX_BATCH). */
-export const purgeVerifiedBatch = async (): Promise<RunResult> =>
-	purgeRun({ live: true });
 
 /**
  * Current candidates, always freshly computed. (A module-level 5-minute
@@ -790,7 +931,8 @@ export interface PurgeCliOptions {
 
 /**
  * The `bun src/jobs/purge.ts` command line. Returns the process exit code:
- * 0, 1 (a step failed, or the arguments are wrong), or EXIT_LOCK_BUSY.
+ * 0, 1 (a step failed, the arguments are wrong, or the run reports
+ * candidates that failed their gate or their submit), or EXIT_LOCK_BUSY.
  *
  * Only `run` writes archive state (tombstones, the like-set mirror), so only
  * `run` takes the bucket lock — the same one the poller, the archiver Worker
@@ -806,13 +948,12 @@ export const purgeCli = async (
 	const rest = argv.slice(1);
 	try {
 		if (sub === "backup") {
-			await backupAll();
-			return 0;
+			const { failed } = await backupAll();
+			return failed > 0 ? 1 : 0; // like `verify`: failures are a failed run
 		}
 		if (sub === "verify") {
 			const sampleIdx = rest.indexOf("--sample");
-			const sample =
-				sampleIdx >= 0 ? Number(rest[sampleIdx + 1]) : undefined;
+			const sample = sampleIdx >= 0 ? Number(rest[sampleIdx + 1]) : undefined;
 			const { failed } = await verifyBackups(sample);
 			return failed > 0 ? 1 : 0;
 		}
@@ -825,7 +966,7 @@ export const purgeCli = async (
 		}
 		if (sub === "run") {
 			const { live, batchN } = parseRunArgs(rest);
-			return lockedCommand(
+			const code = await lockedCommand(
 				`purge run (${live ? "LIVE" : "dry-run"})`,
 				{ fid: ARCHIVER_FID, store: options.store },
 				async (store, line) => {
@@ -841,8 +982,16 @@ export const purgeCli = async (
 					line(
 						`purge: ${result.deleted} deleted, ${result.skipped} skipped, ${result.failed} failed`,
 					);
+					// Thrown inside the command, so the terminal status carries the
+					// failure too, not only the exit code (1, from lockedCommand).
+					if (result.failed > 0) {
+						throw new Error(
+							`${result.failed} candidate(s) failed their gate or submit`,
+						);
+					}
 				},
 			);
+			return code;
 		}
 		printUsage();
 		return sub === "" ? 0 : 1;

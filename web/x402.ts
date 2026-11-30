@@ -18,6 +18,34 @@ import type { Context } from "hono";
 import { getAddress } from "viem";
 import type { Env } from "./env";
 
+/** The x402 middleware's own type: it answers with a Response, or with nothing after setting `c.res`. */
+type GateMiddleware = (
+	c: Context<{ Bindings: Env }>,
+	next: () => Promise<void>,
+) => Promise<unknown>;
+
+/**
+ * Run the paid page through the x402 middleware, and take the middleware's
+ * answer — not the page's. It answers in two ways: by RETURNING a Response
+ * (the 402 paywall, a facilitator error), or by calling `next`, settling
+ * the payment, and SETTING `c.res`: to the paid page plus the settlement
+ * headers, or to a 402 when the settlement failed. `next` having run means
+ * the payment VERIFIED, not that it was collected: the wrapper used to
+ * return the page it had captured whenever the middleware returned nothing,
+ * which is exactly the settle-failure case — and it dropped the settlement
+ * headers on success.
+ */
+export const throughGate = async (
+	gate: GateMiddleware,
+	c: Context<{ Bindings: Env }>,
+	onPaid: () => Response,
+): Promise<Response> => {
+	const gateResult = await gate(c, async () => {
+		c.res = onPaid();
+	});
+	return gateResult instanceof Response ? gateResult : c.res;
+};
+
 export const FACILITATOR_URL = "https://cf-x402-facilitator.artlu.workers.dev";
 const PAY_TO_ADDRESS = "0xAa591218305E621D8A128309e655A91e49A87a92";
 const PRICE = "$0.01";
@@ -27,11 +55,11 @@ const DEFAULT_MAX_TIMEOUT_SECONDS = 900;
 export interface Gate {
 	username: string;
 	allowlist: Set<string>; // lowercased addresses
-	/** Run the x402 middleware: 402/paywall on failure, onPaid() on success. */
+	/** Run the x402 middleware: 402/paywall on failure, onPaid() on success — see throughGate. */
 	gate: (
 		c: Context<{ Bindings: Env }>,
 		onPaid: () => Response,
-	) => Promise<Response | undefined>;
+	) => Promise<Response>;
 	/** Verify a payment signature header and return the payer address. */
 	verifyPayer: (c: Context<{ Bindings: Env }>) => Promise<string | undefined>;
 }
@@ -212,14 +240,7 @@ const buildGate = async (env: Env): Promise<Gate> => {
 	return {
 		username,
 		allowlist,
-		gate: async (c, onPaid) => {
-			let served: Response | undefined;
-			const gateResult = await x402Gate(c, async () => {
-				served = onPaid();
-			});
-			if (gateResult instanceof Response) return gateResult;
-			return served;
-		},
+		gate: (c, onPaid) => throughGate(x402Gate, c, onPaid),
 		verifyPayer,
 	};
 };
