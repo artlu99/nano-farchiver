@@ -51,9 +51,11 @@ export const createStoreRunContext = (store: ArchiveStore): RunContext => ({
 });
 
 /**
- * The production backend: the bucket. Used by `bun run doIt` (the hourly
- * cron) and the purge CLI — the local SQLite backend remains available as
- * `createSqliteRunContext()` for tests and local experiments only.
+ * The production backend: the bucket, for a caller that is not handed a
+ * context built on the store it holds the run lock on (`doIt`'s default).
+ * Executors build theirs with `createStoreRunContext(store)` instead. The
+ * local SQLite backend remains available as `createSqliteRunContext()` for
+ * tests and local experiments only.
  */
 export const runtimeContext = (): RunContext =>
 	createStoreRunContext(new S3Store(s3ConfigFromEnv()));

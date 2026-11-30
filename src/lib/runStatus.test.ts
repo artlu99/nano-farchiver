@@ -128,6 +128,33 @@ describe("readRunStatus — is a run active?", () => {
 		expect(view.stale).toBe(false);
 	});
 
+	test("a manual run (doIt, purge) counts through its own heartbeat — and a renewal leaves takenAt alone", async () => {
+		const store = new MemoryStore();
+		// held for 25 min, renewed a minute ago
+		await store.put(
+			LOCK_KEY,
+			JSON.stringify({ takenAt: NOW - 25 * 60_000, id: "x", renewedAt: NOW - 60_000 }),
+		);
+		const manual = {
+			running: true,
+			fid: 3319217,
+			phase: "manual",
+			startedAt: NOW - 25 * 60_000,
+			updatedAt: NOW - 30_000,
+			lastLine: "doIt: rendering",
+		};
+		await writeRunStatus(store, manual);
+		const alive = await readRunStatus(store, 3319217, NOW);
+		expect(alive.running).toBe(true);
+		expect(alive.stale).toBe(false);
+		// the lock's age is measured from the renewal, but the run still STARTED at takenAt
+		expect(alive.takenAt).toBe(NOW - 25 * 60_000);
+		await writeRunStatus(store, { ...manual, updatedAt: NOW - PROGRESS_STALE_MS - 1 });
+		const quiet = await readRunStatus(store, 3319217, NOW);
+		expect(quiet.running).toBe(false);
+		expect(quiet.stale).toBe(true);
+	});
+
 	test("carries the sweep cursor and the raw progress", async () => {
 		const store = new MemoryStore();
 		await writeRunStatus(store, progress({ phase: "sweep" }));

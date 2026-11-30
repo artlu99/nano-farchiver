@@ -214,12 +214,16 @@ bounded/idempotent). `web` reaches the archiver server-side through the `ARCHIVE
 service binding (never exposed to the browser). If a private deployment ever needs
 auth, a shared-token header is a two-line addition — deliberately out of scope now.
 
-Single writer across executors: both the archiver Worker (`POST /runs`) and the
-server poller (`scripts/poll-run-request.ts`) take the same bucket lock
-(`meta/lock`, `src/lib/runLock.ts`; create-only, 30-minute takeover of a crashed
-run's lock, fenced release). `running` in the status is derived from that lock, with
-the run's own progress snapshot as a heartbeat: a held lock whose run has gone
-quiet for 10 minutes is reported `stale`.
+Single writer across executors: every writer — the archiver Worker (`POST /runs`),
+the server poller (`scripts/poll-run-request.ts`) and the manual commands (`bun run
+doIt`, `purge run`) — holds the same bucket lock through `withRunLock`
+(`meta/lock`, `src/lib/runLock.ts`): a create-only acquire, renewal after half the
+TTL for runs that last that long, a 30-minute takeover of a crashed run's lock, and
+a release fenced by a conditional refresh. Ownership is the lock's `id` — re-read
+after any 412, because a retried PUT can answer 412 against its own object. A busy
+executor is refused, never queued. `running` in the status is derived from that
+lock, with the run's own progress snapshot as a heartbeat (manual runs publish one
+too): a held lock whose run has gone quiet for 10 minutes is reported `stale`.
 
 ## 7. Code organization
 

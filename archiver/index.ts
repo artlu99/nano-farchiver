@@ -1,6 +1,6 @@
 import { createStoreRunContext, type RunContext } from "../src/ctx";
 import { runTick, type TickResult } from "../src/jobs/tick";
-import { acquireRunLock, releaseRunLock } from "../src/lib/runLock";
+import { RunBusyError, withRunLock } from "../src/lib/runLock";
 import { readRunStatus, StatusWriter } from "../src/lib/runStatus";
 import { runRequestKey } from "../src/store/indexModel";
 import { S3Store } from "../src/store/s3";
@@ -16,12 +16,13 @@ import { S3Store } from "../src/store/s3";
  *   scheduled (cron)    same tick (unused: no cron trigger is configured).
  *
  * Single-writer: the bucket lock in src/lib/runLock.ts — the SAME lock the
- * server poller takes — with a 30-minute takeover for crashed runs. The two
+ * server poller and the manual writers (`bun run doIt`, `purge run`) take —
+ * held through `withRunLock`: renewed for a long run, released whatever
+ * happens, and a crashed run's lock is taken over after 30 minutes. The
  * executors used to lock different things (flock on the server, a lock
- * object here) and neither knew about the other. Overlapping invocations
- * lose the lock race and no-op. The tick is bounded; a crashed tick loses
- * only the buffered index (objects persist; the next tick re-tags by
- * re-crawl).
+ * object here) and none knew about the others. Overlapping invocations lose
+ * the lock race and no-op. The tick is bounded; a crashed tick loses only
+ * the buffered index (objects persist; the next tick re-tags by re-crawl).
  */
 
 export interface Env {
@@ -66,25 +67,25 @@ const tickOptions = (env: Env, status: StatusWriter) => ({
 	onProgress: status.push,
 });
 
-class BusyError extends Error {
-	constructor() {
-		super("busy");
-		this.name = "BusyError";
-	}
-}
-
-/** One locked tick; the status is landed and the lock released whatever happens. */
+/**
+ * One locked tick. The terminal status is landed — inside the lock — and the
+ * lock released, whatever happens. RunBusyError when another executor holds
+ * the lock: nothing ran.
+ */
 const runLockedTick = async (env: Env): Promise<TickResult> => {
 	const s = getStore(env);
-	const lock = await acquireRunLock(s);
-	if (lock === "busy") throw new BusyError();
 	const status = new StatusWriter(s);
-	try {
-		return await runTick(archiverFid(env), newContext(env), tickOptions(env, status));
-	} finally {
-		await status.flush(); // land the terminal status before the lock goes
-		await releaseRunLock(s, lock);
-	}
+	return withRunLock(s, async () => {
+		try {
+			return await runTick(
+				archiverFid(env),
+				newContext(env),
+				tickOptions(env, status),
+			);
+		} finally {
+			await status.flush(); // land the terminal status before the lock goes
+		}
+	});
 };
 
 const handleRun = async (env: Env): Promise<Response> => {
@@ -92,7 +93,7 @@ const handleRun = async (env: Env): Promise<Response> => {
 		const result = await runLockedTick(env);
 		return Response.json({ queued: true, result });
 	} catch (error) {
-		if (error instanceof BusyError) {
+		if (error instanceof RunBusyError) {
 			return Response.json({ queued: false, reason: "busy" }, { status: 409 });
 		}
 		console.error("tick error:", error);
@@ -141,7 +142,7 @@ export default {
 				`scheduled tick: ${result.renders} renders, ${result.hydrated} hydrated, ${result.failures} failures`,
 			);
 		} catch (error) {
-			if (!(error instanceof BusyError)) throw error;
+			if (!(error instanceof RunBusyError)) throw error;
 			console.log("scheduled tick: previous run still active — skipping");
 		}
 	},

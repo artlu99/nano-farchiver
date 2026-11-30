@@ -15,9 +15,10 @@ One S3-compatible bucket (`nano-farchiver`) is the contract between three pieces
   run: a crashed run loses only the buffer; objects persist and the next run re-tags
   (self-healing by re-crawl). Production runs on a server: an hourly cron sets the
   `meta/run-request` marker (`scripts/cron-set-run-request.sh`), and an every-minute
-  poller consumes it (`scripts/poll-run-request.ts`) under `flock -n logs/doit.lock`.
-  **Single-writer rule:** never run two `doIt`/purge writers concurrently — a second
-  writer can corrupt `meta/index.json`.
+  poller consumes it (`scripts/poll-run-request.ts`). **Single-writer rule:** every
+  writer — the poller, the archiver worker, `bun run doIt`, `purge:run` — takes the
+  same bucket lock (`meta/lock`, `src/lib/runLock.ts`), and a second one is refused
+  instead of getting the chance to corrupt `meta/index.json`.
 - **Web worker** (`web/`, read-only, live at
   [farchiver-web.artlu.workers.dev](https://farchiver-web.artlu.workers.dev)) —
   `/browse`, `/timeline`, `/api/*` served straight from the bucket; x402 paywall on the
@@ -49,11 +50,11 @@ Everything runs through `package.json` scripts:
 
 | Script | What it does |
 |---|---|
-| `bun run doIt` | One archiver run: fetch → tag → heal → render → bucket (needs `S3_*`) |
+| `bun run doIt` | One full archiver run: fetch → tag → heal → render → bucket (needs `S3_*`). Under the run lock: exit 75 and nothing done while another run holds it |
 | `bun run backup:all` | Raw backup + gate of all live casts (no deletes) |
 | `bun run backup:verify [--sample N]` | Re-run the cryptographic gate on manifest backups; exit 1 on failures |
 | `bun run backup:checkpoint` | Offsite sync (git push / rsync) + `CHECKPOINT.json` |
-| `bun run purge:run` | Purge loop — **dry-run is the default**: lists candidates + gate results, deletes nothing |
+| `bun run purge:run` | Purge loop — **dry-run is the default**: lists candidates + gate results, deletes nothing. Under the run lock: exit 75 while another run holds it |
 | `bun run purge:run --live [N]` | Live deletes, up to N (or `PURGE_MAX_BATCH`); auto-checkpoints first; needs `FARCASTER_SIGNER_PRIVATE_KEY` |
 | `bun run import:s3` | Backfill the bucket from the legacy local SQLite archive (`db/queue.db3`, read-only) |
 | `bun run import:s3 --dry-run` | Full import pipeline against MemoryStore — no network |
@@ -64,7 +65,7 @@ Everything runs through `package.json` scripts:
 | `bun run web:dev` | `wrangler dev` for the web worker |
 | `bun run web:deploy` | Deploy the web worker |
 | `bun run archiver:deploy` | Deploy the archiver worker (`bun:sqlite` aliased to a build stub) |
-| `bun run test` | Hermetic test suite (23 files). Plain `bun test` (no args) ALSO runs a live-API integration test — prefer the script |
+| `bun run test` | Hermetic test suite (26 files). Plain `bun test` (no args) ALSO runs a live-API integration test — prefer the script |
 
 Production wiring (server crontab):
 
@@ -73,13 +74,17 @@ Production wiring (server crontab):
 5 3 * * *    find <repo>/logs -name "*.log" -mtime +14 -delete
 # hourly marker set (script self-cds; absolute paths so the line needs no cd)
 17 * * * *   mkdir -p <repo>/logs && <repo>/scripts/cron-set-run-request.sh >> <repo>/logs/set-run-request.log 2>&1
-# every-minute poller — the actual executor; flock between poller invocations.
-# Each run also takes the bucket's meta/lock (src/lib/runLock.ts) — the same lock
-# the archiver worker's POST /runs takes — so two executors can never write at once.
+# every-minute poller — the actual executor. The flock only keeps poller
+# invocations from overlapping each other; mutual exclusion with every other
+# writer (the archiver worker, doIt, purge) is the bucket's meta/lock
+# (src/lib/runLock.ts), taken inside each run.
 * * * * *    cd <repo> && mkdir -p logs && flock -n logs/doit.lock ~/.bun/bin/bun scripts/poll-run-request.ts >> logs/poll-requests.log 2>&1
 ```
 
-Wrap manual `bun run doIt` / purge runs in the same `flock` while the poller is active.
+Manual `bun run doIt` and `purge:run` take that bucket lock themselves, so they need
+no `flock`: while another run holds it they do nothing and exit **75**. The lock is
+renewed for a run of any length; a run whose holder crashed is taken over after 30
+minutes, and both kinds of run show on the landing page.
 Dated run logs land in `logs/`; the cron lines append to `logs/set-run-request.log`
 (hourly) and `logs/poll-requests.log` (per actual run) — all `*.log` are pruned at
 14 days. The `mkdir -p` in each line self-heals the directory a fresh checkout won't
@@ -161,8 +166,9 @@ Knobs: `PURGE_MIN_AGE_DAYS`, `PURGE_MAX_BATCH` (50), `PURGE_DELAY_MS` (1000),
   content-addressed/idempotent, and a fresh run re-tags + re-renders (skip-if-rendered
   makes that cheap). There are no delete paths for archived objects.
 - Stuck "running" badge on the landing page: a run whose progress has been silent
-  for 10 minutes is shown as **stale**; the run lock (`meta/lock`, shared by the
-  poller and the archiver worker) frees a crashed run after 30 minutes.
+  for 10 minutes is shown as **stale**; the run lock (`meta/lock`, taken by every
+  writer — the poller, the archiver worker, `doIt`, `purge:run`) frees a crashed run
+  after 30 minutes.
 
 ## Development
 

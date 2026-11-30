@@ -1,5 +1,5 @@
 import type { Database as SqliteDatabase } from "bun:sqlite";
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -138,10 +138,17 @@ db = dbModule.getDb();
 const {
 	applyResumeRules,
 	computeCandidates,
+	parseRunArgs,
+	purgeCli,
 	purgeRun,
 	refreshSelfReactions,
 	signerDoctor,
 } = await import("./purge");
+const { EXIT_LOCK_BUSY } = await import("../lib/lockedCommand");
+const { acquireRunLock, LOCK_KEY, releaseRunLock } = await import(
+	"../lib/runLock"
+);
+const { getJSON, INDEX_KEY, runStatusKey } = await import("../store/indexModel");
 const { backupMessage, readBackupFiles, selfHealFromBackups } = await import(
 	"../lib/backup"
 );
@@ -540,5 +547,77 @@ describe("self-heal", () => {
 			.query("SELECT reason FROM deleted_casts WHERE hash = ?")
 			.get(fixtureOld.hashHex) as { reason: string } | undefined;
 		expect(tombstone?.reason).toBe("not found upstream");
+	});
+});
+
+describe("purge CLI", () => {
+	test("--live [N]: N is honored only when it is a real size", () => {
+		expect(parseRunArgs([])).toEqual({ live: false });
+		expect(parseRunArgs(["--live"])).toEqual({ live: true });
+		expect(parseRunArgs(["--live", "3"])).toEqual({ live: true, batchN: 3 });
+		expect(parseRunArgs(["--live", "--foo"])).toEqual({ live: true });
+		// `--live 0` used to fall through to the default cap: up to
+		// PURGE_MAX_BATCH real deletes behind an argument that asks for none
+		expect(() => parseRunArgs(["--live", "0"])).toThrow("at least 1");
+		expect(() => parseRunArgs(["--live", "2.5"])).toThrow("at least 1");
+	});
+
+	test("run is refused while another run holds the lock: EXIT_LOCK_BUSY, nothing written", async () => {
+		const store = new MemoryStore();
+		const other = await acquireRunLock(store);
+		if (other === "busy") throw new Error("expected a free lock");
+		const quiet = spyOn(console, "error").mockImplementation(() => {});
+		expect(await purgeCli(["run"], { store })).toBe(EXIT_LOCK_BUSY);
+		quiet.mockRestore();
+		expect((await store.list("")).keys).toEqual([LOCK_KEY]);
+		await releaseRunLock(store, other);
+	});
+
+	test("run holds the lock for its whole duration, then releases it", async () => {
+		const store = new MemoryStore();
+		// purgeRun's first index read is its first read of the archive
+		const lockSeen: boolean[] = [];
+		const plainGet = store.get.bind(store);
+		store.get = async (key: string) => {
+			if (key === INDEX_KEY) lockSeen.push((await plainGet(LOCK_KEY)) !== null);
+			return plainGet(key);
+		};
+		const quiet = spyOn(console, "error").mockImplementation(() => {});
+		expect(await purgeCli(["run"], { store })).toBe(0);
+		quiet.mockRestore();
+		expect(lockSeen.length).toBeGreaterThan(0);
+		expect(lockSeen.every(Boolean)).toBe(true);
+		expect(await store.get(LOCK_KEY)).toBeNull();
+		expect(await getJSON(store, runStatusKey)).toMatchObject({
+			running: false,
+			lastLine: "purge: 0 deleted, 0 skipped, 0 failed",
+		});
+	});
+
+	test("two purge runs at once: exactly one runs", async () => {
+		const store = new MemoryStore();
+		const quiet = spyOn(console, "error").mockImplementation(() => {});
+		const codes = await Promise.all([
+			purgeCli(["run"], { store }),
+			purgeCli(["run"], { store }),
+		]);
+		quiet.mockRestore();
+		expect(codes.sort()).toEqual([0, EXIT_LOCK_BUSY]);
+		expect(await store.get(LOCK_KEY)).toBeNull();
+	});
+
+	test("a bad --live size is refused before anything is locked: exit 1", async () => {
+		const store = new MemoryStore();
+		const quiet = spyOn(console, "error").mockImplementation(() => {});
+		expect(await purgeCli(["run", "--live", "0"], { store })).toBe(1);
+		quiet.mockRestore();
+		expect((await store.list("")).keys).toEqual([]);
+	});
+
+	test("unknown subcommand: usage, exit 1; none: usage, exit 0", async () => {
+		const quiet = spyOn(console, "log").mockImplementation(() => {});
+		expect(await purgeCli(["nope"])).toBe(1);
+		expect(await purgeCli([])).toBe(0);
+		quiet.mockRestore();
 	});
 });

@@ -16,20 +16,24 @@ export const PROGRESS_STALE_MS = 10 * 60_000;
 const PROGRESS_INTERVAL_MS = 2_000;
 
 /**
- * Progress sink for one tick. Writes are SERIALIZED — each waits for the
- * one before it. They used to be issued without waiting: a throttled (429)
+ * Progress sink for one run. Writes are SERIALIZED — each waits for the one
+ * before it. They used to be issued without waiting: a throttled (429)
  * progress PUT that S3Store retried could then land AFTER the terminal
  * `running:false` write, leaving the status object stuck mid-run until the
  * next run happened to overwrite it.
+ *
+ * `T` is the snapshot shape: a tick publishes TickProgress, a manual run
+ * (`bun run doIt`, `purge run`) its own — every executor that holds the lock
+ * is reported `running`, so each has to keep the heartbeat honest.
  */
-export class StatusWriter {
+export class StatusWriter<T extends { running: boolean } = TickProgress> {
 	private chain: Promise<unknown> = Promise.resolve();
 	private lastPush = 0;
 
 	constructor(private readonly store: ArchiveStore) {}
 
 	/** Never throws; never blocks. Terminal events (running:false) always write. */
-	readonly push = (progress: TickProgress): void => {
+	readonly push = (progress: T): void => {
 		const now = Date.now();
 		if (progress.running && now - this.lastPush < PROGRESS_INTERVAL_MS) return;
 		this.lastPush = now;

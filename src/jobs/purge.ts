@@ -8,7 +8,11 @@ import {
 	ReactionType,
 } from "@farcaster/core";
 import invariant from "tiny-invariant";
-import { defaultRunContext, type RunContext, runtimeContext } from "../ctx";
+import {
+	createStoreRunContext,
+	defaultRunContext,
+	type RunContext,
+} from "../ctx";
 import type { ReactionEntry } from "../data/types";
 import {
 	backupMessage,
@@ -31,6 +35,8 @@ import {
 	snapReactionsByFid,
 	snapSubmitMessage,
 } from "../lib/snapchain";
+import { EXIT_LOCK_BUSY, lockedCommand } from "../lib/lockedCommand";
+import type { ArchiveStore } from "../store/types";
 import { type GateResult, checkpointMatchesManifest, gateFromDisk } from "../lib/verify";
 import { markCastsDeleted } from "./read";
 
@@ -425,6 +431,8 @@ export const purgeRun = async (options: {
 	live: boolean;
 	batchN?: number;
 	ctx?: RunContext;
+	/** Status lines for a run that publishes one (the CLI); counts only — never a cast. */
+	onLine?: (text: string) => void;
 }): Promise<RunResult> => {
 	const { live, batchN } = options;
 	const ctx = options.ctx ?? defaultRunContext();
@@ -491,6 +499,9 @@ export const purgeRun = async (options: {
 	console.log(
 		`candidates: ${candidates.length} (batch ${batch.length}${live ? ", LIVE" : ", dry-run"})`,
 	);
+	options.onLine?.(
+		`purge: ${candidates.length} candidate(s), batch of ${batch.length} (${live ? "LIVE" : "dry-run"})`,
+	);
 
 	const result: RunResult = {
 		dryRun: !live,
@@ -513,6 +524,7 @@ export const purgeRun = async (options: {
 	}
 
 	if (live) await ensureLivePreconditions();
+	if (live) options.onLine?.("purge: backups gated, signer and checkpoint verified");
 
 	// Crash recovery — only after the preconditions. The resume path submits
 	// live CastRemoves; it used to run first, before the signer doctor and
@@ -745,42 +757,99 @@ const printUsage = (): void => {
   backup              full backup + gate of all live casts (no deletes)
   verify [--sample N] re-run the gate on manifest backups from disk
   checkpoint          offsite sync (git push / rsync) + CHECKPOINT.json
-  run [--live [N]]    dry-run by default; --live [N] deletes N candidates`);
+  run [--live [N]]    dry-run by default; --live [N] deletes N candidates
+
+run takes the archive's run lock (src/lib/runLock.ts) and does nothing, exit
+${EXIT_LOCK_BUSY}, while another run — the poller, the archiver worker, doIt —
+holds it.`);
 };
 
-if (import.meta.main) {
-	const sub = process.argv[2] ?? "";
-	const rest = process.argv.slice(3);
+/** `run [--live [N]]`: dry-run unless `--live`; `N`, when given, caps the batch. */
+export const parseRunArgs = (
+	rest: string[],
+): { live: boolean; batchN?: number } => {
+	const liveIdx = rest.indexOf("--live");
+	if (liveIdx < 0) return { live: false };
+	const size = rest[liveIdx + 1];
+	if (size === undefined || size.startsWith("--")) return { live: true };
+	// A size that is given must be a real one. `--live 0` used to fall through
+	// to the default cap and delete up to PURGE_MAX_BATCH casts.
+	const batchN = Number(size);
+	if (!Number.isInteger(batchN) || batchN < 1) {
+		throw new Error(
+			`--live expects a batch size of at least 1, got "${size}" (omit it for the default cap)`,
+		);
+	}
+	return { live: true, batchN };
+};
+
+export interface PurgeCliOptions {
+	/** The archive bucket; defaults to the production one (S3_* env). */
+	store?: ArchiveStore;
+}
+
+/**
+ * The `bun src/jobs/purge.ts` command line. Returns the process exit code:
+ * 0, 1 (a step failed, or the arguments are wrong), or EXIT_LOCK_BUSY.
+ *
+ * Only `run` writes archive state (tombstones, the like-set mirror), so only
+ * `run` takes the bucket lock — the same one the poller, the archiver Worker
+ * and `bun run doIt` take. `backup`, `verify` and `checkpoint` work on local
+ * `backups/` and have to keep working when the bucket is not there at all
+ * (publishing the manifest to it is best-effort), so they never wait on it.
+ */
+export const purgeCli = async (
+	argv: string[],
+	options: PurgeCliOptions = {},
+): Promise<number> => {
+	const sub = argv[0] ?? "";
+	const rest = argv.slice(1);
 	try {
 		if (sub === "backup") {
 			await backupAll();
-		} else if (sub === "verify") {
+			return 0;
+		}
+		if (sub === "verify") {
 			const sampleIdx = rest.indexOf("--sample");
-			const sample = sampleIdx >= 0 ? Number(rest[sampleIdx + 1]) : undefined;
+			const sample =
+				sampleIdx >= 0 ? Number(rest[sampleIdx + 1]) : undefined;
 			const { failed } = await verifyBackups(sample);
-			process.exitCode = failed > 0 ? 1 : 0;
-		} else if (sub === "checkpoint") {
+			return failed > 0 ? 1 : 0;
+		}
+		if (sub === "checkpoint") {
 			const done = await checkpoint();
 			console.log(
 				`checkpoint: ${done.count} entries via ${done.via} (sha ${done.manifest_sha256.slice(0, 12)}…)`,
 			);
-		} else if (sub === "run") {
-			const liveIdx = rest.indexOf("--live");
-			const live = liveIdx >= 0;
-			let batchN: number | undefined;
-			if (live) {
-				const n = Number(rest[liveIdx + 1]);
-				if (Number.isFinite(n) && n > 0) batchN = n;
-			}
-			// CLI targets the production archive (the bucket), not the local
-			// SQLite test bed.
-			await purgeRun({ live, batchN, ctx: runtimeContext() });
-		} else {
-			printUsage();
-			process.exitCode = sub === "" ? 0 : 1;
+			return 0;
 		}
+		if (sub === "run") {
+			const { live, batchN } = parseRunArgs(rest);
+			return lockedCommand(
+				`purge run (${live ? "LIVE" : "dry-run"})`,
+				{ fid: ARCHIVER_FID, store: options.store },
+				async (store, line) => {
+					line("purge: refreshing the like set");
+					// The CLI targets the production archive (the bucket), not
+					// the local SQLite test bed.
+					const result = await purgeRun({
+						live,
+						batchN,
+						ctx: createStoreRunContext(store),
+						onLine: line,
+					});
+					line(
+						`purge: ${result.deleted} deleted, ${result.skipped} skipped, ${result.failed} failed`,
+					);
+				},
+			);
+		}
+		printUsage();
+		return sub === "" ? 0 : 1;
 	} catch (error) {
 		console.error(error instanceof Error ? error.message : String(error));
-		process.exitCode = 1;
+		return 1;
 	}
-}
+};
+
+if (import.meta.main) process.exitCode = await purgeCli(process.argv.slice(2));
