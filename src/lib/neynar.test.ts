@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { createStoreRunContext, type RunContext } from "../ctx";
 import {
 	hasCastInDb,
@@ -9,7 +9,31 @@ import {
 import { initDb } from "../lib/db";
 import { MemoryStore } from "../store/memory";
 import { makeCast, makeReply } from "../test/fixtures";
-import { getCasts } from "./neynar";
+
+// Bun loads every test file into one process, and the job tests mock
+// "../lib/neynar" for their own purposes — under that leak these tests used
+// to run against their stand-in `getCasts` and fail. The query-string import
+// loads the REAL module regardless; upstream is the fetch stub below.
+// (The specifier is widened to `string` so TypeScript doesn't try to
+// resolve the query suffix.)
+const realSpecifier: string = "./neynar?real=1";
+const realNeynar = (await import(realSpecifier)) as typeof import("./neynar");
+const { getCasts } = realNeynar;
+
+/**
+ * Run `fn` with the canonical "../lib/neynar" binding — what jobs/read.ts
+ * holds — pointing at the real module, then put back whatever was there
+ * (the later suites rely on their own mock).
+ */
+const withRealNeynar = async (fn: () => Promise<void>): Promise<void> => {
+	const previous = await import("./neynar");
+	mock.module("../lib/neynar", () => realNeynar);
+	try {
+		await fn();
+	} finally {
+		mock.module("../lib/neynar", () => previous);
+	}
+};
 
 // The store-vs-default backend trap: fetched casts must land in the run
 // context's backend, not the implicit SQLite default. Before the ctx
@@ -62,16 +86,20 @@ describe("getCasts ctx threading", () => {
 	});
 
 	test("hydrateReferencedParents closes the missing-parent anti-join", async () => {
-		const ctx = newRunContext();
-		const parent = makeCast();
-		const reply = makeReply(parent);
-		await tagCasts([reply], ctx);
-		expect(await missingParentHashes(ctx)).toEqual([parent.hash]);
+		// hydrateReferencedParents lives in jobs/read.ts, which holds its own
+		// (leak-prone) binding of getCasts — run it against the real module.
+		await withRealNeynar(async () => {
+			const ctx = newRunContext();
+			const parent = makeCast();
+			const reply = makeReply(parent);
+			await tagCasts([reply], ctx);
+			expect(await missingParentHashes(ctx)).toEqual([parent.hash]);
 
-		serveCasts([parent]);
-		await hydrateReferencedParents(3, ctx);
+			serveCasts([parent]);
+			await hydrateReferencedParents(3, ctx);
 
-		expect(await missingParentHashes(ctx)).toEqual([]);
-		expect(await hasCastInDb(parent.hash, ctx)).toBe(true);
+			expect(await missingParentHashes(ctx)).toEqual([]);
+			expect(await hasCastInDb(parent.hash, ctx)).toBe(true);
+		});
 	});
 });

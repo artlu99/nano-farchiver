@@ -90,10 +90,15 @@ separate `restore` command (folded into `doIt` self-heal), `purge:plan` (folded 
 - [ ] like-set refresh (every command, **full pagination — never incremental**; unlikes are the delete signal):
       upsert seen / delete vanished in `self_reactions(target_hash, type DEFAULT 'like', updated_at, PK(target_hash,type))` — disposable mirror
 - [ ] preflight: every live cast has a `casts` row, else abort + drift report (`candidates ⊆ live ⊆ casts ⊆ backups`); live runs also run `signer doctor` + **auto-checkpoint** (offsite sync + CHECKPOINT.json; abort if sync fails — no manual step)
-- [ ] resume rules at startup: **finish** tombstoned+live+unliked ⇒ re-submit (CastRemove idempotent); **release** tombstoned+live+liked ⇒ remove tombstone (protocol wins); **settled** tombstoned+absent ⇒ no-op
-- [ ] candidates = live − likeSet (− recastSet if `PURGE_RECAST_KEEPS`) − tombstoned, age ≥ `getPolicy().minAgeDays`
+- [ ] resume rules at startup, in LIVE runs only, after preflight + doctor + checkpoint: **finish** tombstoned+live+unliked ⇒ re-submit (CastRemove idempotent)
+      through the same ladder as a fresh delete (gate from disk, current policy, fresh like re-check);
+      **release** tombstoned+live+liked ⇒ remove tombstone (protocol wins); **settled** tombstoned+absent ⇒ no-op.
+      Dry-run reports what it would do and changes nothing
+- [ ] candidates = live − likeSet (− recastSet if `PURGE_RECAST_KEEPS`) − tombstoned, age ≥ `getPolicy(fid)` `minAgeDays` (read from the run's own store — the rows `/api/policy` serves)
+- [ ] order per run: candidates → preflight → back up + gate the WHOLE batch → doctor + auto-checkpoint (so it covers every backup the run creates) → resume → deletes
 - [ ] per candidate (oldest first, cap `PURGE_MAX_BATCH`, `N` if `--live N`):
-  - [ ] `castById`: 404 ⇒ `markCastsDeleted("not found upstream")`, done; transport error ⇒ FAIL
+  - [ ] `castById`: gone ⇒ skip; a "not found upstream" tombstone is written only when a second independent source (Neynar) agrees —
+        this gateway's listings and lookups come from lagging replicas, and nothing releases that tombstone; transport error ⇒ FAIL
   - [ ] gate from disk; no valid backup ⇒ back up + gate now, abort on failure
   - [ ] default dry-run: log "would delete" table, exit 0 (`--live [N]` to actually delete)
   - [ ] age re-check vs **current** policy ⇒ skip if too young (mid-run policy changes apply immediately)

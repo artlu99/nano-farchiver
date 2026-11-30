@@ -24,7 +24,7 @@ const PRICE = "$0.01";
 const NETWORK = "eip155:8453"; // Base mainnet
 const DEFAULT_MAX_TIMEOUT_SECONDS = 900;
 
-interface Gate {
+export interface Gate {
 	username: string;
 	allowlist: Set<string>; // lowercased addresses
 	/** Run the x402 middleware: 402/paywall on failure, onPaid() on success. */
@@ -42,10 +42,23 @@ let gatePromise: Promise<Gate> | undefined;
  * The x402 paywall stack, ported from server.ts and built lazily on first
  * use. DISABLED unless X402_API_KEY is configured — ungated mode serves full
  * content (dev/staging; the paywall is prod-only config).
+ *
+ * The built gate is memoised for the isolate; a FAILURE to build it is not.
+ * A rejected promise used to be cached too, so a facilitator blip during
+ * cold start turned every later request into a 500 for the isolate's whole
+ * life, and the facilitator was never contacted again.
  */
-export const getGate = (env: Env): Promise<Gate | undefined> => {
-	gatePromise ??= buildGate(env);
+export const getGate = (env: Env): Promise<Gate> => {
+	gatePromise ??= buildGate(env).catch((error: unknown) => {
+		gatePromise = undefined; // let the next request try again
+		throw error;
+	});
 	return gatePromise;
+};
+
+/** Test hook: forget the memoised gate. */
+export const resetGate = (): void => {
+	gatePromise = undefined;
 };
 
 const buildGate = async (env: Env): Promise<Gate> => {

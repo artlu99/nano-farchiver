@@ -10,9 +10,11 @@ const FID = ARCHIVER_FID;
 const FULL_CONVERSATIONS_MODE = true;
 
 /**
- * The writer pipeline: fetch upstream → tag → heal → render → R2.
- * Runs on the hourly cron via scripts/cron-store-archiver.sh (flock-enforced
- * single writer).
+ * Manual full run of the writer pipeline: fetch upstream → tag → heal → render → R2.
+ * Production executes the bounded tick instead (`scripts/poll-run-request.ts`
+ * → jobs/tick.ts, hourly, under the shared bucket lock). This entry point also
+ * runs the self-heal from local `backups/` and is NOT lock-aware: wrap manual
+ * runs in the poller's `flock` while the poller is active (AGENTS.md).
  */
 export const doIt = async (fid: number, ctx: RunContext = runtimeContext()) => {
 	await ctx.data.deferCommits();

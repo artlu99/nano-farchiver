@@ -88,6 +88,74 @@ export const readManifest = (): ManifestEntry[] => {
 	return lines.map((line) => JSON.parse(line) as ManifestEntry);
 };
 
+/**
+ * Rewrite one manifest entry in place. The manifest is append-only for new
+ * casts; this only updates an existing line (the last one for that hash) and
+ * leaves every other line byte-identical. Used to persist gate results —
+ * they used to be set on a freshly parsed copy and silently discarded, so
+ * `verified` stayed false forever. Changes the manifest sha, i.e. the next
+ * live purge re-checkpoints before deleting (by design).
+ */
+export const updateManifestEntry = (
+	hash: string,
+	patch: Partial<ManifestEntry>,
+): void => {
+	const path = manifestPath();
+	if (!existsSync(path)) return;
+	const lines = readFileSync(path, "utf-8").split("\n");
+	for (let i = lines.length - 1; i >= 0; i--) {
+		const line = lines[i];
+		if (!line) continue;
+		let entry: ManifestEntry;
+		try {
+			entry = JSON.parse(line) as ManifestEntry;
+		} catch {
+			continue;
+		}
+		if (entry.hash !== hash) continue;
+		lines[i] = JSON.stringify({ ...entry, ...patch });
+		writeFileSync(path, lines.join("\n"));
+		return;
+	}
+};
+
+/** Persist a gate result on the manifest (what `/api/archive/stats` reads). */
+export const recordVerification = (
+	hash: string,
+	verified: ManifestEntry["verified"],
+): void => updateManifestEntry(hash, { verified });
+
+/**
+ * Publish the manifest to the bucket so the read-only web stats
+ * (`backed_up`, `backed_up_verified`) reflect the latest backup/checkpoint
+ * rather than whenever `import:s3` last ran. Best-effort: the bucket copy
+ * is for observability — the offsite copy is the git/rsync checkpoint.
+ */
+export const publishManifest = async (): Promise<boolean> => {
+	if (!process.env.S3_ENDPOINT || !existsSync(manifestPath())) return false;
+	const { S3Store, s3ConfigFromEnv } = await import("../store/s3");
+	const { backupManifestKey } = await import("../store/indexModel");
+	await new S3Store(s3ConfigFromEnv()).put(
+		backupManifestKey,
+		new Uint8Array(readFileSync(manifestPath())),
+	);
+	return true;
+};
+
+export const publishManifestBestEffort = async (
+	context: string,
+): Promise<void> => {
+	try {
+		if (await publishManifest()) {
+			console.log(`manifest published to bucket (${context})`);
+		}
+	} catch (error) {
+		console.warn(
+			`manifest publish skipped (${context}): ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
+};
+
 const manifestHashes = (): Set<string> =>
 	new Set(readManifest().map((entry) => entry.hash));
 
@@ -208,6 +276,7 @@ export const checkpoint = async (): Promise<Checkpoint> => {
 	const via = await syncOffsite();
 	const done: Checkpoint = { ...checkpointState, via };
 	writeFileSync(checkpointPath(), JSON.stringify(done, null, "\t"));
+	await publishManifestBestEffort("checkpoint");
 	return done;
 };
 
@@ -243,11 +312,18 @@ export const castFromBackupMessage = (msg: SnapMessage): Cast => {
 };
 
 /**
- * Always-on archive self-heal (post-`bun clean`, or pre-warmed backups):
- * for every manifest entry of ARCHIVER_FID missing from `casts`, re-insert it.
- * Live casts come back via the normal Neynar fetch path; purged casts are
- * rebuilt from the backup proto and rendered directly into out/ (they are
- * tombstoned, so castsLoop skips them — the file is written here, once).
+ * Always-on archive self-heal, for every manifest entry of ARCHIVER_FID that
+ * is missing from `casts`:
+ *   - not archived, not tombstoned → fetch it (live casts come back via the
+ *     normal Neynar fetch path, which also tombstones the ones upstream
+ *     reports gone);
+ *   - still unarchived and STILL not tombstoned after that → the fetch did
+ *     not confirm anything (upstream error / timeout). A network failure is
+ *     not proof a cast is gone, so it is left for the next run — never
+ *     tombstoned here (nothing would release that tombstone);
+ *   - tombstoned (self-purged, or confirmed gone upstream) → rebuilt from
+ *     the backup proto and rendered directly into out/, once. They stay
+ *     tombstoned, so castsLoop skips them.
  */
 export const selfHealFromBackups = async (
 	outDir = "out",
@@ -265,7 +341,8 @@ export const selfHealFromBackups = async (
 		`self-heal: ${missing.length} manifest-backed cast(s) missing from archive`,
 	);
 
-	// Live casts: existing Neynar path inserts the row (and auto-tombstones absent ones).
+	// Live casts: existing Neynar path inserts the row (and tombstones the
+	// ones upstream reports gone).
 	const unfetched: ManifestEntry[] = [];
 	for (const entry of missing) {
 		if (!(await ctx.data.isDeleted(entry.hash))) unfetched.push(entry);
@@ -279,8 +356,15 @@ export const selfHealFromBackups = async (
 
 	// Purged casts: rebuild from the backup proto and render once.
 	let healed = 0;
+	let unconfirmed = 0;
 	for (const entry of missing) {
 		if (await getCastFromHash(entry.hash, undefined, ctx)) continue; // live path succeeded
+		if (!(await ctx.data.isDeleted(entry.hash))) {
+			// Neither archived nor tombstoned: the fetch above confirmed
+			// nothing. A network failure is not proof a cast is gone.
+			unconfirmed += 1;
+			continue;
+		}
 		const backup = readBackupFiles(entry.hash);
 		if (!backup) {
 			console.error(
@@ -289,13 +373,27 @@ export const selfHealFromBackups = async (
 			continue;
 		}
 		const cast = castFromBackupMessage(backup.json);
-		await ctx.data.restoreTombstonedCast(
-			cast,
-			"restored from backup",
-			Date.now(),
+		try {
+			await ctx.data.restoreTombstonedCast(
+				cast,
+				"restored from backup",
+				Date.now(),
+			);
+			await renderHealedFile(entry, cast, ctx.out(outDir), ctx);
+			healed += 1;
+		} catch (error) {
+			// one bad entry must not abort the rest of the heal; a failed
+			// write surfaces here (it used to be swallowed) and is retried
+			// on the next run
+			console.error(
+				`self-heal: ${entry.hash} failed: ${error instanceof Error ? error.message : String(error)} — retrying next run`,
+			);
+		}
+	}
+	if (unconfirmed > 0) {
+		console.error(
+			`self-heal: ${unconfirmed} cast(s) still unarchived and not confirmed gone upstream — left for the next run`,
 		);
-		await renderHealedFile(entry, cast, ctx.out(outDir), ctx);
-		healed += 1;
 	}
 	if (healed > 0)
 		console.log(`self-heal: rebuilt ${healed} purged cast(s) from backups/`);

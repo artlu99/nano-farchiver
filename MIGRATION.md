@@ -205,15 +205,21 @@ Self-heal from `backups/` stays a step in the run, parameterized per fid
 ```
 POST /runs          → 200 {queued:true,result} | 409 {queued:false,reason:"busy"}
 POST /runs/request  → 200 {requested:true} — inverted lockfile (meta/run-request marker)
-GET  /runs/status   → 200 {running, takenAt, cursorOffset, progress}
+GET  /runs/status   → 200 {running, stale, takenAt, cursorOffset, progress}
 GET  /health        → 200 {status:"ok"}
 ```
 
 No auth, no signatures. Rationale: the endpoints are read-only in effect (a run is
-bounded/idempotent — bucket lock with 30-minute stale takeover; status is a read).
-`web` reaches the archiver server-side through the `ARCHIVER` service binding
-(never exposed to the browser). If a private deployment ever needs auth, a
-shared-token header is a two-line addition — deliberately out of scope now.
+bounded/idempotent). `web` reaches the archiver server-side through the `ARCHIVER`
+service binding (never exposed to the browser). If a private deployment ever needs
+auth, a shared-token header is a two-line addition — deliberately out of scope now.
+
+Single writer across executors: both the archiver Worker (`POST /runs`) and the
+server poller (`scripts/poll-run-request.ts`) take the same bucket lock
+(`meta/lock`, `src/lib/runLock.ts`; create-only, 30-minute takeover of a crashed
+run's lock, fenced release). `running` in the status is derived from that lock, with
+the run's own progress snapshot as a heartbeat: a held lock whose run has gone
+quiet for 10 minutes is reported `stale`.
 
 ## 7. Code organization
 

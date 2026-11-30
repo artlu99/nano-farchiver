@@ -9,6 +9,7 @@ import { hash2filename, normalizeHash } from "../lib/helpers";
 import { loadIndex } from "../store/indexModel";
 import { MemoryStore } from "../store/memory";
 import { makeCast } from "../test/fixtures";
+import { markCastsDeleted, tagCasts } from "./read";
 import { type TickProgress, tickCursorKey } from "./tick";
 
 // self-heal must no-op in tests: point BACKUPS_DIR at an empty temp dir
@@ -96,7 +97,7 @@ describe("runTick (budgeted pipeline)", () => {
 		]);
 	});
 
-	test("rotation wraps around the feed list", async () => {
+	test("rotation wraps around the archived list", async () => {
 		feedCasts = [10, 11, 12, 13].map((i) => makeCast({ hash: hashAt(i) }));
 		// first pass: everything known → the sweep is what runs
 		await runTick(3319217, ctx, { hydrateBudget: 10, tickMs: 60_000 });
@@ -110,6 +111,34 @@ describe("runTick (budgeted pipeline)", () => {
 		// offset 3 wraps: positions 3 then 0
 		expect(second.hydrated).toBe(2);
 		expect(second.offset).toBe(1);
+	});
+
+	test("sweep reaches archived casts the short-circuited feed no longer carries", async () => {
+		// archived on earlier runs — today's feed stops before them
+		const older = [70, 71, 72].map((i) => makeCast({ hash: hashAt(i) }));
+		await tagCasts(older, ctx);
+		feedCasts = [73, 74].map((i) => makeCast({ hash: hashAt(i) }));
+
+		const result = await runTick(3319217, ctx, {
+			hydrateBudget: 10,
+			tickMs: 60_000,
+		});
+		expect(result.unknown).toBe(2);
+		for (const cast of older) {
+			expect(stats.conversations).toContain(cast.hash); // swept from the archive object
+		}
+		// full wrap over 5 archived casts: cursor back at 0, nothing left unvisited
+		expect(result.offset).toBe(0);
+		expect(new Set(stats.conversations).size).toBe(5);
+	});
+
+	test("tombstoned casts are not swept", async () => {
+		const gone = makeCast({ hash: hashAt(80) });
+		await tagCasts([gone], ctx);
+		await markCastsDeleted([gone.hash], "self-purge (not liked by owner)", Date.now(), ctx);
+		stats.conversations = [];
+		await runTick(3319217, ctx, { hydrateBudget: 10, tickMs: 60_000 });
+		expect(stats.conversations).not.toContain(gone.hash);
 	});
 
 	test("renders land in the bucket and the rendered map after flush", async () => {

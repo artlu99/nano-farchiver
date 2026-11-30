@@ -1,4 +1,4 @@
-import { marked } from "marked";
+import { Marked, type Tokens } from "marked";
 import { escapeHtml } from "../src/lib/helpers";
 
 import type { ArchiveStore } from "../src/store/types";
@@ -10,6 +10,66 @@ import {
 	type StatTile,
 	statsHtml,
 } from "./page";
+
+/**
+ * The archive renders markdown that embeds UNTRUSTED text: every archived
+ * cast's text (hundreds of authors), plus link/image metadata scraped from
+ * arbitrary sites. marked passes raw HTML through untouched and no longer
+ * checks link schemes, so without this a cast containing
+ * `<img src=x onerror=…>` — or an og:title crafted to break out of the
+ * `alt="…"` attribute the embed renderer writes — would execute on the
+ * archive's origin.
+ *
+ * Allowed: exactly what the archive's own renderer emits.
+ *   - `<img src="https://…" [height="N"] [width="N"] alt="…">` — embed
+ *     previews, channel icons, avatars (src/lib/markdown.ts). Matched
+ *     strictly: an alt containing `"` or `<>` breaks the shape and the
+ *     whole tag is shown as text instead of trusted.
+ *   - http(s) and relative (archive-internal) links and images.
+ * Everything else is escaped, never dropped, so nothing is silently lost.
+ */
+const ARCHIVE_IMG =
+	/^<img src="(https:\/\/[^"<>]+)"(?: height="\d+")?(?: width="\d+")? alt="[^"<>]*" \/>$/;
+
+/** marked's own URL encoding, behind an http(s)-or-relative scheme check. */
+const safeHref = (href: string | null): string | null => {
+	if (href === null) return null;
+	const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(href);
+	if (hasScheme && !/^https?:/i.test(href)) return null;
+	try {
+		return encodeURI(href).replace(/%25/g, "%");
+	} catch {
+		return null;
+	}
+};
+
+const archiveMarked = new Marked({
+	renderer: {
+		html({ text }: Tokens.HTML | Tokens.Tag): string {
+			return ARCHIVE_IMG.test(text) ? text : escapeHtml(text);
+		},
+		link({ href, title, text, tokens, autolink }: Tokens.Link): string {
+			const inner = autolink ? escapeHtml(text) : this.parser.parseInline(tokens);
+			const safe = safeHref(href);
+			if (safe === null) return inner;
+			const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
+			return `<a href="${escapeHtml(safe)}"${titleAttr}>${inner}</a>`;
+		},
+		image({ href, title, text, tokens }: Tokens.Image): string {
+			const alt = tokens
+				? this.parser.parseInline(tokens, this.parser.textRenderer)
+				: text;
+			const safe = safeHref(href);
+			if (safe === null) return escapeHtml(alt);
+			const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
+			return `<img src="${escapeHtml(safe)}" alt="${escapeHtml(alt)}"${titleAttr}>`;
+		},
+	},
+});
+
+/** Markdown → HTML for an archived file, with untrusted markup escaped (see above). */
+export const renderMarkdown = (body: string): string =>
+	archiveMarked.parse(body) as string;
 
 /** Username directories under out/ (ListObjectsV2 with a delimiter). */
 export const listUsernames = async (store: ArchiveStore): Promise<string[]> => {
@@ -87,7 +147,7 @@ export const browseFileHtml = (
 	const title = filename.replace(/\.md$/, "");
 
 	let html = breadcrumb([username, filename]);
-	html += marked(body);
+	html += renderMarkdown(body);
 
 	if (Object.keys(frontmatter).length > 0) {
 		html += `<dl>`;

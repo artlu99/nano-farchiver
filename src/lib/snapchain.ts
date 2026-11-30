@@ -119,19 +119,38 @@ export const snapReactionsByFid = (
 		maxMessages,
 	);
 
+const statusOf = (error: unknown): number | undefined =>
+	error && typeof error === "object" && "status" in error
+		? (error as { status?: number }).status
+		: undefined;
+
+/**
+ * Gateway message by id, or null once the gateway CONSISTENTLY reports it
+ * gone. This gateway serves from lagging replicas — castsByFid is known to
+ * list phantom hashes — so a single 404 proves as little as a single
+ * listing does; read as "gone", a lagged 404 would tombstone a live cast (a
+ * state no resume rule releases). Absence is confirmed by `attempts` 404s in
+ * a row. 400 stays terminal (a malformed request won't heal); anything else
+ * throws — a network problem is never proof of deletion.
+ */
 export const snapCastById = async (
 	fid: number,
 	hash: string,
+	attempts = 3,
 ): Promise<SnapMessage | null> => {
-	try {
-		return await api.get<SnapMessage>("/castById", { query: { fid, hash } });
-	} catch (error) {
-		if (error && typeof error === "object" && "status" in error) {
-			const status = (error as { status?: number }).status;
-			if (status === 404 || status === 400) return null;
+	for (let attempt = 0; attempt < attempts; attempt++) {
+		try {
+			return await api.get<SnapMessage>("/castById", { query: { fid, hash } });
+		} catch (error) {
+			const status = statusOf(error);
+			if (status === 400) return null;
+			if (status !== 404) throw error;
+			if (attempt < attempts - 1) {
+				await new Promise((resolve) => setTimeout(resolve, 300 * 2 ** attempt));
+			}
 		}
-		throw error;
 	}
+	return null;
 };
 
 /** Does `fid` have a `reactionType` reaction on cast `targetHash`? Early-exits on hit. */

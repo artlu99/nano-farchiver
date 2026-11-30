@@ -33,6 +33,22 @@ import type {
 } from "./types";
 
 /**
+ * An index mutation. Kept as a closure while commits are deferred so a lost
+ * If-Match race can be *rebased* (replayed on top of what the other writer
+ * committed) instead of clobbered.
+ */
+type IndexMutation = (draft: ArchiveIndex) => void;
+
+/**
+ * Create-only writes race by design; only the lost create race (412) is
+ * benign. Anything else — a 5xx, a transport error — must surface: swallowing
+ * it leaves an index entry whose object never landed, and nothing repairs that.
+ */
+const ignoreCreateRace = (error: unknown): void => {
+	if (!(error instanceof PreconditionFailedError)) throw error;
+};
+
+/**
  * Bucket-backed ArchiveData: `casts/*` / `users/*` / `deleted/*` objects are
  * truth, `meta/index.json` is the read cache (MIGRATION.md §3). Writes go
  * objects-first, then one If-Match index commit — the archiver-service path
@@ -52,8 +68,12 @@ export class StoreArchiveData implements ArchiveData {
 				at: number;
 		  }
 		| undefined;
-	/** Set while `deferCommits()` is active: index mutations stay in memory. */
-	private deferred: { etag?: string } | undefined;
+	/**
+	 * Set while `deferCommits()` is active: index mutations are applied to the
+	 * cached snapshot in memory (so in-run reads see them) AND recorded in
+	 * `ops`, which `flushCommits()` can replay onto a newer remote index.
+	 */
+	private deferred: { etag?: string; ops: IndexMutation[] } | undefined;
 
 	constructor(store: ArchiveStore) {
 		this.store = store;
@@ -85,14 +105,16 @@ export class StoreArchiveData implements ArchiveData {
 	/**
 	 * Mutate the index through the active commit mode: immediate (conditional
 	 * RMW per call, awaited — tombstone-before-submit ordering depends on it)
-	 * or deferred (in-memory; one PUT at `flushCommits()`).
+	 * or deferred (applied to the cached snapshot now, recorded for the one
+	 * PUT at `flushCommits()`).
 	 */
-	private async commit(mutate: (draft: ArchiveIndex) => void): Promise<void> {
+	private async commit(mutate: IndexMutation): Promise<void> {
 		if (this.deferred) {
 			const cached = this.cachedIndex;
 			if (!cached) return;
 			mutate(cached.index);
 			cached.at = Date.now();
+			this.deferred.ops.push(mutate);
 			return;
 		}
 		const committed = await commitIndex(this.store, mutate);
@@ -101,7 +123,7 @@ export class StoreArchiveData implements ArchiveData {
 
 	async deferCommits(): Promise<void> {
 		await this.readIndex(); // populate the cache + etag before deferring
-		this.deferred = { etag: this.cachedIndex?.etag };
+		this.deferred = { etag: this.cachedIndex?.etag, ops: [] };
 	}
 
 	async flushCommits(): Promise<void> {
@@ -110,25 +132,35 @@ export class StoreArchiveData implements ArchiveData {
 		if (!state) return;
 		const cached = this.cachedIndex;
 		if (!cached) return;
-		cached.index.updatedAt = Date.now();
+		let draft = cached.index;
 		let etag = state.etag;
 		for (let attempt = 0; attempt < 3; attempt++) {
+			draft.updatedAt = Date.now();
 			try {
-				const result = await saveIndex(this.store, cached.index, etag);
-				this.setCachedIndex(cached.index, result.etag);
+				const result = await saveIndex(this.store, draft, etag);
+				this.setCachedIndex(draft, result.etag);
 				return;
 			} catch (error) {
-				if (error instanceof PreconditionFailedError) {
-					// Single-writer means this should not happen; if it does,
-					// accept the remote etag and overwrite with our full state.
-					console.warn(
-						"flushCommits: index changed underneath — overwriting with local run state",
-					);
-					const loaded = await loadIndex(this.store);
-					etag = loaded?.etag;
+				if (!(error instanceof PreconditionFailedError)) {
+					throw error;
+				}
+				// Lost the If-Match race: another writer committed since this
+				// run loaded its snapshot. Rebase — replay the buffered
+				// mutations on top of what landed — rather than clobber it
+				// (a clobber here silently drops the other writer's
+				// tombstones). Safe because every mutation is a deterministic
+				// assignment over its draft.
+				console.warn(
+					"flushCommits: index changed underneath — rebasing buffered mutations",
+				);
+				const loaded = await loadIndex(this.store);
+				if (!loaded) {
+					etag = undefined; // vanished: retry as a create
 					continue;
 				}
-				throw error;
+				draft = loaded.index;
+				etag = loaded.etag;
+				for (const op of state.ops) op(draft);
 			}
 		}
 		throw new Error(
@@ -157,13 +189,17 @@ export class StoreArchiveData implements ArchiveData {
 				{
 					ifNoneMatch: "*",
 				},
-			).catch(() => {
-				// already tombstoned — ignore matches the SQLite semantics
-			}),
+			).catch(ignoreCreateRace), // already tombstoned — the SQLite INSERT OR IGNORE semantics
 		);
 		await this.commit((index) => {
 			for (const hash of normalized) {
-				index.deleted[hash] = [reason, deletedAt];
+				// INSERT OR IGNORE (the interface contract, and the SQLite
+				// twin's behavior): the first tombstone wins, so the ledger
+				// keeps WHY a cast left — a later "not found upstream" must
+				// not overwrite a "self-purge" record.
+				if (index.deleted[hash] === undefined) {
+					index.deleted[hash] = [reason, deletedAt];
+				}
 			}
 		});
 	}
@@ -192,13 +228,8 @@ export class StoreArchiveData implements ArchiveData {
 	}
 
 	async countReplies(fid: number, hash: string): Promise<number> {
-		const parentKey = normalizeHash(hash);
 		const index = await this.readIndex();
-		let count = 0;
-		for (const entry of Object.values(index.casts)) {
-			if (entry[2] === parentKey && entry[3] === fid) count += 1;
-		}
-		return count;
+		return repliesTo(index, normalizeHash(hash), fid);
 	}
 
 	async listCasts(): Promise<CastRef[]> {
@@ -302,14 +333,19 @@ export class StoreArchiveData implements ArchiveData {
 				this.store.put(castKey(hash), JSON.stringify(cast)),
 		);
 
-		// One index commit for the whole batch (last: reply-count bumps for
-		// parents already present — the live counter replaces countReplies SQL).
+		// One index commit for the whole batch (last: reply counts for parents
+		// already present — recomputed from the index, see `repliesTo`).
 		await this.commit((draft) => {
 			for (const { fid, username } of userEntries) {
-				draft.users[String(fid)] = { username };
+				draft.users[String(fid)] ??= { username };
 			}
+			// Insert-if-absent: idempotent when replayed onto an index another
+			// writer already committed (flushCommits rebase) — an entry that
+			// landed meanwhile keeps its reply count.
 			for (const { hash, cast } of freshCasts) {
-				draft.casts[hash] = indexEntryFor(cast);
+				if (draft.casts[hash] === undefined) {
+					draft.casts[hash] = indexEntryFor(cast);
+				}
 				const quotes = [...new Set(quoteHashes(cast))];
 				if (quotes.length > 0) {
 					draft.quotes[hash] = [
@@ -317,11 +353,18 @@ export class StoreArchiveData implements ArchiveData {
 					];
 				}
 			}
+			// Every mutation here is a deterministic assignment, so overlapping
+			// batches (processQueuedCast tags one conversation from 2–3 phases
+			// at once) and rebased replays can't double-count.
+			const touchedParents = new Set<string>();
 			for (const { cast } of freshCasts) {
-				if (!cast.parent_hash) continue;
-				const parentKey = normalizeHash(cast.parent_hash);
+				if (cast.parent_hash) {
+					touchedParents.add(normalizeHash(cast.parent_hash));
+				}
+			}
+			for (const parentKey of touchedParents) {
 				const parent = draft.casts[parentKey];
-				if (parent) parent[4] += 1;
+				if (parent) parent[4] = repliesTo(draft, parentKey, parent[0]);
 			}
 		});
 	}
@@ -368,17 +411,13 @@ export class StoreArchiveData implements ArchiveData {
 		// carrying both the casts entry and the tombstone.
 		await this.store
 			.put(castKey(hash), JSON.stringify(cast), { ifNoneMatch: "*" })
-			.catch(() => {
-				// already archived — keep existing bytes
-			});
+			.catch(ignoreCreateRace); // already archived — keep existing bytes
 		await putJSON(
 			this.store,
 			deletedKey(hash),
 			{ reason, deleted_at: deletedAt },
 			{ ifNoneMatch: "*" },
-		).catch(() => {
-			// already tombstoned
-		});
+		).catch(ignoreCreateRace); // already tombstoned
 		await this.commit((draft) => {
 			if (draft.casts[hash] === undefined) draft.casts[hash] = entry;
 			draft.deleted[hash] ??= [reason, deletedAt];
@@ -442,6 +481,23 @@ export class StoreArchiveData implements ArchiveData {
 
 const PUT_CONCURRENCY = 8;
 const INDEX_CACHE_TTL_MS = 60_000;
+
+/**
+ * Reply count for one parent over an index — the same live count
+ * `countReplies` returns, used to (re)derive the tuple's `replyCount` slot
+ * whenever a batch touches that parent.
+ */
+const repliesTo = (
+	index: ArchiveIndex,
+	parentKey: string,
+	parentFid: number,
+): number => {
+	let count = 0;
+	for (const entry of Object.values(index.casts)) {
+		if (entry[2] === parentKey && entry[3] === parentFid) count += 1;
+	}
+	return count;
+};
 
 /** Index tuple builder shared by tagCasts and restoreTombstonedCast. */
 const indexEntryFor = (cast: Cast): CastIndexEntry => {

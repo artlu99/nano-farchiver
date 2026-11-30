@@ -1,10 +1,11 @@
 import type { Database as SqliteDatabase } from "bun:sqlite";
 import { beforeEach, describe, expect, mock, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ed25519, hexStringToBytes } from "@farcaster/core";
 import type { SnapMessage } from "../lib/snapchain";
+import { checkpointMatchesManifest } from "../lib/verify";
 import {
 	buildSignedSnapMessage,
 	makeReactionMessage,
@@ -47,6 +48,9 @@ const snapchainMock = {
 	reactions: [] as SnapMessage[],
 	castByIdResult: null as SnapMessage | null,
 	hasReaction: false,
+	doctorOk: true,
+	/** signer keys the mocked registry reports as registered (per-test fixtures) */
+	extraSigners: [] as string[],
 	submitCalls: [] as { tombstonePresentAtSubmit: boolean | null }[],
 	submitHash: null as string | null,
 };
@@ -82,13 +86,51 @@ mock.module("../lib/snapchain", () => ({
 	getCastsByParent: async () => [],
 }));
 
+const neynarMock = { existsUpstream: null as boolean | null };
+
+// Order of side-effecting upstream calls — proves what ran before what.
+const seq: string[] = [];
+
 mock.module("../lib/neynar", () => ({
 	getCasts: async () => [],
+	castExistsUpstream: async () => neynarMock.existsUpstream,
 	getCronFeed: async () => ({ casts: [] }),
 	getReplies: async () => ({ casts: [] }),
 	getConversation: async () => ({
 		conversation: { cast: {}, chronological_parent_casts: [] },
 	}),
+}));
+
+mock.module("../lib/snapchain", () => ({
+	snapCastsByFid: async () => snapchainMock.castsByFid,
+	snapReactionsByFid: async () => snapchainMock.reactions,
+	snapCastById: async () => snapchainMock.castByIdResult,
+	snapHasReaction: async () => snapchainMock.hasReaction,
+	// [] ⇒ signer doctor FAILS ("signer key not registered to this fid")
+	snapOnChainSigners: async () => {
+		seq.push("doctor");
+		if (!snapchainMock.doctorOk) return [];
+		return [
+			...snapchainMock.extraSigners.map((key) => addEvent(key)),
+			addEvent(fixtureOld.signerHex),
+			addEvent(fixtureLiked.signerHex),
+			addEvent(fixtureYoung.signerHex),
+			addEvent(await doctorPubkey()),
+		];
+	},
+	snapSubmitMessage: async () => {
+		seq.push("submit");
+		let tombstonePresentAtSubmit: boolean | null = null;
+		if (snapchainMock.submitHash && db) {
+			const row = db
+				.query("SELECT 1 as one FROM deleted_casts WHERE hash = ?")
+				.get(snapchainMock.submitHash);
+			tombstonePresentAtSubmit = !!row;
+		}
+		snapchainMock.submitCalls.push({ tombstonePresentAtSubmit });
+	},
+	traverse: async () => [],
+	getCastsByParent: async () => [],
 }));
 
 const dbModule = await import("../lib/db");
@@ -104,6 +146,8 @@ const { backupMessage, readBackupFiles, selfHealFromBackups } = await import(
 	"../lib/backup"
 );
 const { markCastsDeleted } = await import("./read");
+const { MemoryStore } = await import("../store/memory");
+const { createStoreRunContext } = await import("../ctx");
 
 beforeEach(() => {
 	dbModule.initDb(":memory:");
@@ -114,6 +158,13 @@ beforeEach(() => {
 	snapchainMock.hasReaction = false;
 	snapchainMock.submitCalls = [];
 	snapchainMock.submitHash = null;
+	snapchainMock.doctorOk = true;
+	snapchainMock.extraSigners = [];
+	neynarMock.existsUpstream = null;
+	seq.length = 0;
+	process.env.PURGE_MIN_AGE_DAYS = "7";
+	process.env.PURGE_REQUIRE_CHECKPOINT = "1";
+	process.env.PURGE_DELAY_MS = "1000";
 });
 
 describe("computeCandidates", () => {
@@ -175,11 +226,11 @@ describe("refreshSelfReactions", () => {
 
 describe("applyResumeRules", () => {
 	test("release: tombstoned + live + liked ⇒ tombstone removed (protocol wins)", async () => {
-		markCastsDeleted([fixtureLiked.hashHex], "self-purge (not liked by owner)");
+		await markCastsDeleted([fixtureLiked.hashHex], "self-purge (not liked by owner)");
 		const { released } = await applyResumeRules(
-			[fixtureLiked.hashHex],
+			[fixtureLiked.snap],
 			{ likes: new Set([fixtureLiked.hashHex]), recasts: new Set() },
-			false,
+			true,
 		);
 		expect(released).toBe(1);
 		const row = (db as unknown as SqliteDatabase)
@@ -188,10 +239,24 @@ describe("applyResumeRules", () => {
 		expect(row).toBeFalsy();
 	});
 
+	test("release is NOT applied in a dry-run (it used to mutate)", async () => {
+		await markCastsDeleted([fixtureLiked.hashHex], "self-purge (not liked by owner)");
+		const { released } = await applyResumeRules(
+			[fixtureLiked.snap],
+			{ likes: new Set([fixtureLiked.hashHex]), recasts: new Set() },
+			false,
+		);
+		expect(released).toBe(0);
+		const row = (db as unknown as SqliteDatabase)
+			.query("SELECT 1 as one FROM deleted_casts WHERE hash = ?")
+			.get(fixtureLiked.hashHex);
+		expect(row).toBeTruthy(); // tombstone untouched
+	});
+
 	test("finish (dry-run): tombstoned + live + unliked ⇒ reported, not submitted", async () => {
-		markCastsDeleted([fixtureOld.hashHex], "self-purge (not liked by owner)");
+		await markCastsDeleted([fixtureOld.hashHex], "self-purge (not liked by owner)");
 		const { finished } = await applyResumeRules(
-			[fixtureOld.hashHex],
+			[fixtureOld.snap],
 			{ likes: new Set(), recasts: new Set() },
 			false,
 		);
@@ -200,10 +265,10 @@ describe("applyResumeRules", () => {
 	});
 
 	test("finish (live): tombstoned + live + unliked ⇒ re-submitted", async () => {
-		markCastsDeleted([fixtureOld.hashHex], "self-purge (not liked by owner)");
+		await markCastsDeleted([fixtureOld.hashHex], "self-purge (not liked by owner)");
 		backupMessage(fixtureOld.snap);
 		const { finished } = await applyResumeRules(
-			[fixtureOld.hashHex],
+			[fixtureOld.snap],
 			{ likes: new Set(), recasts: new Set() },
 			true,
 		);
@@ -211,8 +276,49 @@ describe("applyResumeRules", () => {
 		expect(snapchainMock.submitCalls.length).toBe(1);
 	});
 
+	test("finish (live): a backup that fails the gate blocks the re-submit", async () => {
+		const rotten = await buildSignedSnapMessage({ text: "rotten", ageDays: 30 });
+		await markCastsDeleted([rotten.hashHex], "self-purge (not liked by owner)");
+		const entry = backupMessage(rotten.snap);
+		// bit-rot: the stored bytes no longer match the stored JSON
+		writeFileSync(join(process.env.BACKUPS_DIR ?? "", entry.file), Buffer.from([1, 2, 3]));
+		const { finished } = await applyResumeRules(
+			[rotten.snap],
+			{ likes: new Set(), recasts: new Set() },
+			true,
+		);
+		expect(finished).toBe(0);
+		expect(snapchainMock.submitCalls.length).toBe(0);
+	});
+
+	test("finish (live): the CURRENT age policy applies to a re-submit", async () => {
+		const tenDays = await buildSignedSnapMessage({ text: "ten days", ageDays: 10 });
+		await markCastsDeleted([tenDays.hashHex], "self-purge (not liked by owner)");
+		backupMessage(tenDays.snap);
+		const reactions = { likes: new Set<string>(), recasts: new Set<string>() };
+		// policy raised since the delete was first submitted
+		const ctx = createStoreRunContext(new MemoryStore());
+		await ctx.data.setSetting("purge_min_age_days:3319217", "30");
+		const { finished } = await applyResumeRules([tenDays.snap], reactions, true, ctx);
+		expect(finished).toBe(0);
+		expect(snapchainMock.submitCalls.length).toBe(0);
+	});
+
+	test("finish (live): a like that appeared after the snapshot blocks the re-submit", async () => {
+		await markCastsDeleted([fixtureOld.hashHex], "self-purge (not liked by owner)");
+		backupMessage(fixtureOld.snap);
+		snapchainMock.hasReaction = true;
+		const { finished } = await applyResumeRules(
+			[fixtureOld.snap],
+			{ likes: new Set(), recasts: new Set() },
+			true,
+		);
+		expect(finished).toBe(0);
+		expect(snapchainMock.submitCalls.length).toBe(0);
+	});
+
 	test("settled: tombstoned + absent from live ⇒ no-op", async () => {
-		markCastsDeleted([fixtureOld.hashHex], "self-purge (not liked by owner)");
+		await markCastsDeleted([fixtureOld.hashHex], "self-purge (not liked by owner)");
 		const { finished, released } = await applyResumeRules(
 			[],
 			{ likes: new Set(), recasts: new Set() },
@@ -220,6 +326,19 @@ describe("applyResumeRules", () => {
 		);
 		expect(finished).toBe(0);
 		expect(released).toBe(0);
+	});
+});
+
+describe("policy source", () => {
+	test("the purge enforces the policy stored in ITS OWN context, the one /api/policy publishes", async () => {
+		const tenDays = await buildSignedSnapMessage({ text: "ten days", ageDays: 10 });
+		const ctx = createStoreRunContext(new MemoryStore());
+		const reactions = { likes: new Set<string>(), recasts: new Set<string>() };
+		// env fallback: 7 days → eligible
+		expect((await computeCandidates([tenDays.snap], reactions, ctx)).candidates).toHaveLength(1);
+		// the bucket's settings row says 30 → not eligible (used to be read from SQLite instead)
+		await ctx.data.setSetting("purge_min_age_days:3319217", "30");
+		expect((await computeCandidates([tenDays.snap], reactions, ctx)).candidates).toHaveLength(0);
 	});
 });
 
@@ -293,13 +412,110 @@ describe("purgeRun", () => {
 			.get(fixtureOld.hashHex);
 		expect(row).toBeFalsy();
 	});
+
+	test("live: nothing is submitted — a pending resume delete included — when a precondition fails", async () => {
+		// a delete submitted on an earlier run that hasn't landed yet
+		await markCastsDeleted([fixtureOld.hashHex], "self-purge (not liked by owner)");
+		backupMessage(fixtureOld.snap);
+		seedArchivedRow(fixtureOld);
+		snapchainMock.castsByFid = [fixtureOld.snap];
+		snapchainMock.doctorOk = false; // the precondition that must gate EVERY submit
+
+		await expect(purgeRun({ live: true })).rejects.toThrow("signer doctor failed");
+		expect(seq).toContain("doctor");
+		expect(seq).not.toContain("submit");
+	});
+
+	test("live: the signer doctor runs before the resume re-submit", async () => {
+		process.env.PURGE_REQUIRE_CHECKPOINT = "0";
+		process.env.PURGE_DELAY_MS = "0";
+		await markCastsDeleted([fixtureOld.hashHex], "self-purge (not liked by owner)");
+		backupMessage(fixtureOld.snap);
+		seedArchivedRow(fixtureOld);
+		snapchainMock.castsByFid = [fixtureOld.snap];
+		snapchainMock.submitHash = fixtureOld.hashHex;
+
+		await purgeRun({ live: true });
+		expect(seq.indexOf("doctor")).toBeGreaterThanOrEqual(0);
+		expect(seq.indexOf("doctor")).toBeLessThan(seq.indexOf("submit"));
+		expect(snapchainMock.submitCalls).toHaveLength(1);
+		expect(snapchainMock.submitCalls[0]?.tombstonePresentAtSubmit).toBe(true);
+	});
+
+	test("live: the checkpoint covers the backup this run creates before anything is deleted", async () => {
+		process.env.PURGE_REQUIRE_CHECKPOINT = "0";
+		process.env.PURGE_DELAY_MS = "0";
+		const fresh = await buildSignedSnapMessage({ text: "not backed up yet", ageDays: 30 });
+		snapchainMock.extraSigners = [fresh.signerHex]; // registered ⇒ its fresh backup passes the gate
+		seedArchivedRow(fresh);
+		snapchainMock.castsByFid = [fresh.snap];
+		snapchainMock.castByIdResult = fresh.snap;
+		snapchainMock.submitHash = fresh.hashHex;
+		expect(readBackupFiles(fresh.hashHex)).toBeNull();
+
+		const result = await purgeRun({ live: true });
+		expect(result.deleted).toBe(1);
+		// the backup was written BEFORE the checkpoint, so the checkpoint's
+		// manifest sha still matches after the run (it used to be taken first,
+		// leaving in-loop backups offsite-less when their cast was deleted)
+		expect(checkpointMatchesManifest().ok).toBe(true);
+	});
+});
+
+describe("preflight: listed-but-unfound hashes", () => {
+	const phantom = async (): Promise<SignedFixture> => {
+		const fixture = await buildSignedSnapMessage({ text: "phantom", ageDays: 30 });
+		snapchainMock.castsByFid = [fixture.snap];
+		snapchainMock.castByIdResult = null; // listed by castsByFid, consistently absent by id
+		return fixture;
+	};
+
+	test("a dry-run writes nothing, whatever the second source says", async () => {
+		const fixture = await phantom();
+		for (const exists of [false, null, true]) {
+			neynarMock.existsUpstream = exists;
+			const ctx = createStoreRunContext(new MemoryStore());
+			if (exists === true) {
+				// the second source has it ⇒ genuinely live and unarchived ⇒ abort
+				await expect(purgeRun({ live: false, ctx })).rejects.toThrow("preflight");
+			} else {
+				await purgeRun({ live: false, ctx });
+			}
+			expect(await ctx.data.listDeleted()).toEqual([]);
+		}
+		expect(snapchainMock.submitCalls).toHaveLength(0);
+		expect(fixture.hashHex).toBeTruthy();
+	});
+
+	test("live: tombstoned only when BOTH sources say gone", async () => {
+		await phantom();
+		process.env.PURGE_REQUIRE_CHECKPOINT = "0";
+		process.env.PURGE_DELAY_MS = "0";
+		const ctx = createStoreRunContext(new MemoryStore());
+
+		neynarMock.existsUpstream = null; // unknowable ⇒ not proven
+		await purgeRun({ live: true, ctx });
+		expect(await ctx.data.isDeleted((snapchainMock.castsByFid[0] as SnapMessage).hash)).toBe(false);
+
+		neynarMock.existsUpstream = true; // the second source has it ⇒ real drift
+		await expect(purgeRun({ live: true, ctx })).rejects.toThrow("preflight");
+		expect(await ctx.data.isDeleted((snapchainMock.castsByFid[0] as SnapMessage).hash)).toBe(false);
+
+		neynarMock.existsUpstream = false; // both agree
+		await purgeRun({ live: true, ctx });
+		expect((await ctx.data.listDeleted())[0]?.reason).toBe(
+			"not found upstream (preflight)",
+		);
+		expect(snapchainMock.submitCalls).toHaveLength(0);
+	});
 });
 
 describe("self-heal", () => {
-	test("purged casts missing from `casts` are re-inserted, tombstoned, and re-rendered from backups", async () => {
+	test("purged casts missing from `casts` are re-inserted and re-rendered from backups", async () => {
 		const outDir = mkdtempSync(join(tmpdir(), "farchiver-heal-out-"));
 		backupMessage(fixtureOld.snap);
-		// getCasts mock returns [] ⇒ the cast is treated as gone from the network
+		// the production scenario: purged earlier (tombstone written), cast row lost
+		await markCastsDeleted([fixtureOld.hashHex], "self-purge (not liked by owner)");
 		const healed = await selfHealFromBackups(outDir);
 		expect(healed).toBe(1);
 		const row = (db as unknown as SqliteDatabase)
@@ -307,9 +523,22 @@ describe("self-heal", () => {
 			.get(fixtureOld.hashHex) as { fid: number; data: string } | undefined;
 		expect(row).toBeDefined();
 		expect(row?.fid).toBe(3319217);
+		// the ledger keeps the original reason (the web's self_purged stat reads it)
 		const tombstone = (db as unknown as SqliteDatabase)
 			.query("SELECT reason FROM deleted_casts WHERE hash = ?")
 			.get(fixtureOld.hashHex) as { reason: string } | undefined;
-		expect(tombstone?.reason).toBe("restored from backup");
+		expect(tombstone?.reason).toBe("self-purge (not liked by owner)");
+	});
+
+	test("a cast upstream has confirmed gone is rebuilt from its backup", async () => {
+		const outDir = mkdtempSync(join(tmpdir(), "farchiver-heal-out-"));
+		backupMessage(fixtureOld.snap);
+		await markCastsDeleted([fixtureOld.hashHex], "not found upstream");
+		const healed = await selfHealFromBackups(outDir);
+		expect(healed).toBe(1);
+		const tombstone = (db as unknown as SqliteDatabase)
+			.query("SELECT reason FROM deleted_casts WHERE hash = ?")
+			.get(fixtureOld.hashHex) as { reason: string } | undefined;
+		expect(tombstone?.reason).toBe("not found upstream");
 	});
 });

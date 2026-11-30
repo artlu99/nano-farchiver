@@ -10,6 +10,7 @@ import {
 	userKey,
 } from "./indexModel";
 import { MemoryStore } from "./memory";
+import { S3Store } from "./s3";
 import { PreconditionFailedError, textToBytes } from "./types";
 
 describe("MemoryStore", () => {
@@ -83,6 +84,33 @@ describe("commitIndex", () => {
 		});
 		expect(updated.index.casts["0xabc"]).toBeDefined();
 		expect(updated.index.users[1]?.username).toBe("alice");
+	});
+});
+
+describe("S3Store key safety", () => {
+	test("refuses traversing key segments before any request is made", async () => {
+		// if the guard failed, this would reach the network — make that loud
+		const realFetch = globalThis.fetch;
+		globalThis.fetch = (async () => {
+			throw new Error("NETWORK REACHED");
+		}) as unknown as typeof fetch;
+		try {
+			const store = new S3Store({
+				endpoint: "https://example.invalid",
+				bucket: "bkt",
+				accessKeyId: "k",
+				secretAccessKey: "s",
+			});
+			for (const key of ["out/x/../gated/f.md", "../casts/a.json", "out/./f.md"]) {
+				await expect(store.get(key)).rejects.toThrow("unsafe object key");
+				await expect(store.put(key, "x")).rejects.toThrow("unsafe object key");
+				await expect(store.deleteKey(key)).rejects.toThrow("unsafe object key");
+			}
+			// ordinary keys pass the guard (and reach the stubbed network)
+			await expect(store.get("out/gated/f.md")).rejects.toThrow("NETWORK REACHED");
+		} finally {
+			globalThis.fetch = realFetch;
+		}
 	});
 });
 

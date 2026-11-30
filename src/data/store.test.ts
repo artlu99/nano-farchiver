@@ -27,6 +27,7 @@ import {
 	userKey,
 } from "../store/indexModel";
 import { MemoryStore } from "../store/memory";
+import type { PutOptions, PutResult } from "../store/types";
 import {
 	makeCast,
 	makeHash,
@@ -319,6 +320,28 @@ describe("deferred commits (store backend)", () => {
 		expect(idx?.casts["0xabc0"]).toBeDefined();
 	});
 
+	test("losing the If-Match race rebases instead of clobbering the other writer", async () => {
+		const cast = makeCast();
+		await ctx.data.deferCommits();
+		await tagCasts([cast], ctx); // this run buffers its index edit
+
+		// another writer (e.g. the purge CLI) commits a tombstone meanwhile
+		const other = createStoreRunContext(store);
+		await markCastsDeleted(
+			[cast.hash],
+			"self-purge (not liked by owner)",
+			Date.now(),
+			other,
+		);
+
+		await ctx.data.flushCommits();
+
+		const idx = (await loadIndex(store))?.index;
+		expect(idx?.casts[cast.hash]).toBeDefined(); // our mutation landed…
+		expect(idx?.deleted[cast.hash]?.[0]).toBe("self-purge (not liked by owner)"); // …and theirs survived
+		expect(await ctx.data.isDeleted(cast.hash)).toBe(true); // in-run cache agrees
+	});
+
 	test("renders marked during defer are flushed too", async () => {
 		const parent = makeCast();
 		await ctx.data.deferCommits();
@@ -357,5 +380,77 @@ describe("reactions + settings (store-backed)", () => {
 		expect(await ctx.data.getSetting("purge_min_age_days")).toBe("30");
 		await ctx.data.setSetting("purge_min_age_days:42", "3");
 		expect(await ctx.data.getSetting("purge_min_age_days:42")).toBe("3");
+	});
+});
+
+describe("index writes fail closed (store backend)", () => {
+	// A store whose PUT fails for one key with a non-precondition error —
+	// the shape of a 5xx / transport failure after S3Store's retries.
+	class FlakyStore extends MemoryStore {
+		failKey: string | undefined;
+		override async put(
+			key: string,
+			data: Uint8Array | string,
+			options?: PutOptions,
+		): Promise<PutResult> {
+			if (key === this.failKey) throw new Error("S3 PUT: HTTP 503");
+			return super.put(key, data, options);
+		}
+	}
+
+	test("rebase keeps an entry the other writer already committed intact", async () => {
+		const cast = makeCast();
+		await ctx.data.deferCommits(); // this run's snapshot: cast unknown
+		// …but another writer tags it (and a reply) before this run flushes
+		const other = createStoreRunContext(store);
+		await tagCasts([cast], other);
+		await tagCasts([makeReply(cast)], other);
+		expect((await loadIndex(store))?.index?.casts[cast.hash]?.[4]).toBe(1);
+
+		await tagCasts([cast], ctx); // classified fresh against the stale snapshot
+		await ctx.data.flushCommits();
+
+		const entry = (await loadIndex(store))?.index?.casts[cast.hash];
+		expect(entry?.[4]).toBe(1); // not reset by the replayed insert
+	});
+
+	test("a failed create-only write propagates instead of passing as 'already exists'", async () => {
+		const flaky = new FlakyStore();
+		flaky.failKey = castKey("0xbeef");
+		const data = createStoreRunContext(flaky).data;
+		await expect(
+			data.restoreTombstonedCast(
+				makeCast({ hash: "0xbeef" }),
+				"restored from backup",
+				1,
+			),
+		).rejects.toThrow("HTTP 503");
+		// nothing was committed: no index entry can point at a missing object
+		const idx = (await loadIndex(flaky))?.index;
+		expect(idx?.casts["0xbeef"]).toBeUndefined();
+		expect(idx?.deleted["0xbeef"]).toBeUndefined();
+	});
+
+	test("overlapping batches touching the same reply count it once", async () => {
+		// processQueuedCast tags one conversation from 2–3 concurrent phases
+		await ctx.data.deferCommits();
+		const parent = makeCast();
+		await tagCasts([parent], ctx);
+		const reply = makeReply(parent);
+		await Promise.all([tagCasts([reply], ctx), tagCasts([reply], ctx)]);
+		await ctx.data.flushCommits();
+
+		const idx = (await loadIndex(store))?.index;
+		expect(idx?.casts[parent.hash]?.[4]).toBe(1);
+		expect(await ctx.data.countReplies(parent.author.fid, parent.hash)).toBe(1);
+	});
+
+	test("re-tombstoning keeps the first reason (INSERT OR IGNORE, like the SQLite twin)", async () => {
+		const hash = makeHash();
+		await markCastsDeleted([hash], "self-purge (not liked by owner)", 1000, ctx);
+		await markCastsDeleted([hash], "not found upstream", 2000, ctx);
+		const idx = (await loadIndex(store))?.index;
+		// the purge ledger must keep WHY a cast left
+		expect(idx?.deleted[hash]).toEqual(["self-purge (not liked by owner)", 1000]);
 	});
 });

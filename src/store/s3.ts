@@ -61,6 +61,19 @@ const safeText = async (res: Response): Promise<string> => {
 
 const RETRY_ATTEMPTS = 3;
 
+/**
+ * Object keys must be plain paths. A `.`/`..` segment is refused here — at
+ * the one place a key becomes a URL — because HTTP clients normalize those
+ * away (`out/x/../y` → `out/y`) and this class signs the *normalized* URL,
+ * so the remap would be honored by the bucket. Only request-derived keys
+ * could ever carry one (web /browse); everything else builds keys internally.
+ */
+const assertSafeKey = (key: string): void => {
+	if (key.split("/").some((segment) => segment === "." || segment === "..")) {
+		throw new Error(`unsafe object key: ${key}`);
+	}
+};
+
 /** S3 REST via aws4fetch (sigv4). Runtime-agnostic: Bun + Workers + Node >= 18. */
 export class S3Store implements ArchiveStore {
 	private readonly client: AwsClient;
@@ -77,6 +90,7 @@ export class S3Store implements ArchiveStore {
 	}
 
 	private url(key: string): string {
+		assertSafeKey(key);
 		const encoded = key.split("/").map(encodeURIComponent).join("/");
 		return `${this.base}/${encoded}`;
 	}

@@ -86,12 +86,14 @@
 
 	function renderRun(p) {
 		if (!p || typeof p !== "object") return;
-		// tick budget is 8 min — a running flag older than 10 min means the
-		// writer died mid-run (crash/reboot); show stale instead of running
+		// The server reports `stale` when the run lock is held but its holder's
+		// heartbeat stopped (crash/reboot); a running flag older than 10 min
+		// with no word from the server is treated the same.
 		const STALE_MS = 10 * 60 * 1000;
 		const stale =
-			p.running === true &&
-			(!p.updatedAt || Date.now() - p.updatedAt > STALE_MS);
+			p.stale === true ||
+			(p.running === true &&
+				(!p.updatedAt || Date.now() - p.updatedAt > STALE_MS));
 		const running = p.running === true && !stale;
 		runEls.badge.textContent = running
 			? "running"

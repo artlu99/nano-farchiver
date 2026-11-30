@@ -189,7 +189,7 @@ export const processQueuedCast = async (
 };
 
 const tagThreadConversation = async (threadHash: string, ctx: RunContext) => {
-	const conversation = await getConversation(threadHash);
+	const conversation = await getConversation(threadHash, ctx);
 	await tagCasts(
 		[
 			conversation.conversation.cast,
@@ -201,7 +201,7 @@ const tagThreadConversation = async (threadHash: string, ctx: RunContext) => {
 };
 
 const tagReplies = async (hash: string, ctx: RunContext) => {
-	const replies = await getConversation(hash);
+	const replies = await getConversation(hash, ctx);
 	await tagCasts(
 		[
 			replies.conversation.cast,

@@ -14,18 +14,17 @@ import {
 	markCastsDeleted,
 	tagCasts,
 } from "../jobs/read";
-import { absentHashes, expBackoff } from "./helpers";
+import { absentHashes, expBackoff, normalizeHash } from "./helpers";
 import { withTimeout } from "./timeouts";
 import { timeAsync } from "./timers";
 
 const MAX_SIZE = 10000;
 
-// Within-run API cache (formerly db/cache.db3): one archiver run = one memory
-// space, so `bun clear` is no longer needed between runs. Nothing here is
-// consulted across runs — the persistent archive lives in queue.db3/bucket.
-const feedCache = new Map<number, string>();
-const repliesCache = new Map<number, string>();
-const conversationCache = new Map<string, string>();
+// Within-run API cache (formerly db/cache.db3, then module globals here): the
+// maps live on the RunContext — one archiver run = one memory space, and a
+// Worker isolate must never serve a later tick a previous tick's snapshot.
+// Nothing here is consulted across runs — the persistent archive lives in
+// meta/index.json.
 
 const api = fetcher({
 	base: "https://haatz.quilibrium.com/v2",
@@ -170,14 +169,16 @@ const paginateFeedResponse = async (
 
 			allCasts.push(...res.casts);
 
-			// Short-circuit for incremental runs: if the oldest cast on this page
-			// is already in the archive, all subsequent pages will be older and known.
+			// Short-circuit for incremental runs: if the oldest cast on this
+			// page is already in the archive, all subsequent pages will be
+			// older and known. This has to LEAVE the loop — the `hasMore = …`
+			// below used to overwrite the flag, so the "stop" only logged.
 			const lastCastOnPage = res.casts.at(-1);
 			if (lastCastOnPage && (await hasCastInDb(lastCastOnPage.hash, ctx))) {
 				console.log(
 					`Stopping pagination: oldest cast on page (${lastCastOnPage.hash.slice(0, 10)}...) already in queue`,
 				);
-				hasMore = false;
+				break;
 			}
 
 			// Check if there's a next page
@@ -250,7 +251,7 @@ export const getCronFeed = (
 	ctx: RunContext = defaultRunContext(),
 ): Promise<FeedResponse> =>
 	cachedPaginatedFeed(
-		feedCache,
+		ctx.feedCache,
 		fid,
 		"/farcaster/feed/user/casts/",
 		150,
@@ -263,7 +264,7 @@ export const getReplies = (
 	ctx: RunContext = defaultRunContext(),
 ): Promise<FeedResponse> =>
 	cachedPaginatedFeed(
-		repliesCache,
+		ctx.repliesCache,
 		fid,
 		"/farcaster/feed/user/replies_and_recasts/",
 		50,
@@ -357,9 +358,12 @@ const paginateConversation = async (
 	return mergedConversation;
 };
 
-export const getConversation = async (hash: string): Promise<Conversation> => {
+export const getConversation = async (
+	hash: string,
+	ctx: RunContext = defaultRunContext(),
+): Promise<Conversation> => {
 	// Check cache first
-	const cached = conversationCache.get(hash);
+	const cached = ctx.conversationCache.get(hash);
 	if (cached) {
 		return JSON.parse(cached) as Conversation;
 	}
@@ -375,9 +379,49 @@ export const getConversation = async (hash: string): Promise<Conversation> => {
 	);
 
 	// Cache the complete paginated result
-	conversationCache.set(hash, JSON.stringify(res));
+	ctx.conversationCache.set(hash, JSON.stringify(res));
 
 	return res;
+};
+
+/**
+ * Independent second source for "is this cast still upstream?" — the Neynar
+ * casts endpoint, bypassing the archive (getCasts answers from the archive
+ * for anything already stored). true / false / null (unreachable, or a
+ * response shape we don't recognize). Nothing may write a "gone" tombstone
+ * on the strength of one endpoint's 404 alone.
+ */
+export const castExistsUpstream = async (
+	hash: string,
+): Promise<boolean | null> => {
+	const target = normalizeHash(hash);
+	try {
+		const res = await withTimeout(
+			api.get<
+				| { result?: { casts?: unknown } }
+				| { casts?: unknown }
+				| Record<string, unknown>
+			>(`/farcaster/casts/?casts=${target}`),
+			{
+				timeoutMs: 5000,
+				timeoutMessage: "Timed out waiting for response (5s)",
+			},
+		);
+		const casts =
+			res && typeof res === "object" && "result" in res
+				? (res as { result?: { casts?: unknown } }).result?.casts
+				: (res as { casts?: unknown }).casts;
+		if (!Array.isArray(casts)) return null;
+		return casts.some(
+			(cast) =>
+				!!cast &&
+				typeof cast === "object" &&
+				typeof (cast as Cast).hash === "string" &&
+				normalizeHash((cast as Cast).hash) === target,
+		);
+	} catch {
+		return null;
+	}
 };
 
 /**
@@ -433,10 +477,27 @@ export const getCasts = async (
 					},
 				),
 			);
-			const fetchedCasts =
-				(res && typeof res === "object" && "result" in res
-					? (res as { result?: { casts?: Cast[] } }).result?.casts
-					: (res as { casts?: Cast[] }).casts) ?? [];
+			// Only a recognized success shape may be read as "upstream answered".
+			// A 200 without a casts array (proxy error envelope, upstream shape
+			// drift) proves nothing: reading it as "every hash omitted" would
+			// tombstone the whole batch "not found upstream" — a reason no
+			// resume rule ever releases. Leave the hashes missing instead.
+			const rawCasts =
+				res && typeof res === "object" && "result" in res
+					? (res as { result?: { casts?: unknown } }).result?.casts
+					: (res as { casts?: unknown }).casts;
+			if (!Array.isArray(rawCasts)) {
+				console.error(
+					`casts response has no casts array — leaving ${fetchHashes.length} hash(es) for retry`,
+				);
+				return cachedCasts;
+			}
+			const fetchedCasts = rawCasts.filter(
+				(cast): cast is Cast =>
+					!!cast &&
+					typeof cast === "object" &&
+					typeof (cast as Cast).hash === "string",
+			);
 			// A successful response that omits a hash is upstream confirming
 			// the cast no longer exists — record it as deleted.
 			const absent = absentHashes(fetchHashes, fetchedCasts);

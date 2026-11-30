@@ -19,19 +19,34 @@ export interface RunContext {
 	readonly userCache: Map<number, User>;
 	/** Render target: local out/ root for SQLite, bucket objects for store. */
 	readonly out: (root: string) => RenderSink;
+	/**
+	 * Within-run upstream memos (feed / replies / conversation responses).
+	 * They used to be module globals in lib/neynar.ts, which in a Worker
+	 * isolate would serve every later tick the first tick's feed snapshot.
+	 */
+	readonly feedCache: Map<number, string>;
+	readonly repliesCache: Map<number, string>;
+	readonly conversationCache: Map<string, string>;
 }
+
+/** Fresh per-run scratch space — nothing here may outlive a run. */
+const runCaches = () => ({
+	missingCastHashes: new Set<string>(),
+	userCache: new Map<number, User>(),
+	feedCache: new Map<number, string>(),
+	repliesCache: new Map<number, string>(),
+	conversationCache: new Map<string, string>(),
+});
 
 export const createSqliteRunContext = (): RunContext => ({
 	data: new SqliteArchiveData(),
-	missingCastHashes: new Set(),
-	userCache: new Map(),
+	...runCaches(),
 	out: (root: string) => new FsRenderSink(root),
 });
 
 export const createStoreRunContext = (store: ArchiveStore): RunContext => ({
 	data: new StoreArchiveData(store),
-	missingCastHashes: new Set(),
-	userCache: new Map(),
+	...runCaches(),
 	out: () => new StoreRenderSink(store),
 });
 

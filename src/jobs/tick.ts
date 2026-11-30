@@ -1,5 +1,6 @@
 import type { Cast } from "@neynar/nodejs-sdk/build/api";
 import type { RunContext } from "../ctx";
+import { normalizeHash } from "../lib/helpers";
 import { getCronFeed, getReplies } from "../lib/neynar";
 import {
 	drainMissingCasts,
@@ -17,8 +18,10 @@ import { writeLoop } from "./write";
  * Priority order:
  *   1. hydrate conversations for UNKNOWN casts first (new content)
  *   2. tag every feed cast (cheap, idempotent)
- *   3. rotation sweep over the rest of the feed from the cursor (freshness:
- *      every feed cast re-reads its conversations once per ~budget ticks)
+ *   3. rotation sweep over the fid's ARCHIVED casts from the cursor
+ *      (freshness: every archived cast re-reads its conversations once per
+ *      ~budget ticks). The feed itself stops at the first archived page, so
+ *      the sweep is what keeps old threads current.
  *   4. missing-cast drain, renders (skip-if-rendered makes this near-free
  *      in steady state)
  * All index mutations are deferred and flushed as ONE PUT at the end; a
@@ -68,7 +71,7 @@ export interface TickResult {
 	feedCasts: number;
 	unknown: number;
 	hydrated: number;
-	/** Cursor position into the feed list for the rotation sweep. */
+	/** Cursor position into the fid's archived-cast list for the rotation sweep. */
 	offset: number;
 	renders: number;
 	scanned: number;
@@ -77,6 +80,42 @@ export interface TickResult {
 
 /** Rotation-sweep cursor position, persisted as a settings row (tick_cursor:<fid>). */
 export const tickCursorKey = (fid: number): string => `tick_cursor:${fid}`;
+
+/**
+ * The sweep's work list: the fid's archived, non-tombstoned cast hashes in
+ * archive order (what the full feed used to give us before the
+ * short-circuit — purged casts drop out exactly as they left the feed).
+ */
+const sweepCandidates = async (
+	fid: number,
+	feed: Cast[],
+	ctx: RunContext,
+): Promise<string[]> => {
+	const tombstoned = new Set(
+		(await ctx.data.listDeleted()).map((entry) => normalizeHash(entry.hash)),
+	);
+	const inFeed = new Set(feed.map((cast) => normalizeHash(cast.hash)));
+	const archived = new Set(await ctx.data.listCastHashesByFid(fid));
+	// feed casts are archived by step 1 (tagCasts(all)); a feed cast the index
+	// somehow lacks is still swept, straight from the feed object
+	for (const hash of inFeed) archived.add(hash);
+	return [...archived].filter((hash) => !tombstoned.has(hash));
+};
+
+/** A sweep item the feed didn't carry this tick: its archived object. */
+const archivedCast = async (
+	hash: string,
+	fid: number,
+	ctx: RunContext,
+): Promise<Cast | undefined> => {
+	const data = await ctx.data.getCastData(hash, fid);
+	if (data === undefined) return undefined;
+	try {
+		return JSON.parse(data) as Cast;
+	} catch {
+		return undefined;
+	}
+};
 
 export const runTick = async (
 	fid: number,
@@ -122,6 +161,7 @@ export const runTick = async (
 		const casts = await getCronFeed(fid, ctx);
 		const replies = await getReplies(fid, ctx);
 		all = [...casts.casts, ...replies.casts];
+		const feedByHash = new Map(all.map((cast) => [normalizeHash(cast.hash), cast]));
 		progress("feeds", `feeds: ${all.length} casts in feed`);
 
 		// Identify unknown casts BEFORE tagging (tagging makes them known).
@@ -151,29 +191,38 @@ export const runTick = async (
 			}
 		}
 
-		// 2. rotation sweep over the feed from the cursor position
+		// 2. rotation sweep over the fid's ARCHIVED casts from the cursor
+		//    position (freshness: every archived cast re-reads its
+		//    conversations once per ~budget ticks). Anchored on the archive,
+		//    not the feed: the feed short-circuit returns ~one page in steady
+		//    state, which would shrink the rotation to recent casts and never
+		//    revisit old ones. Archive order appends, so the cursor keeps
+		//    pointing at the same casts as the feed moves underneath it.
+		const sweepList = await sweepCandidates(fid, all, ctx);
 		const cursorRaw = await ctx.data.getSetting(tickCursorKey(fid));
-		const listLen = Math.max(1, all.length);
+		const listLen = Math.max(1, sweepList.length);
 		offset = cursorRaw !== undefined ? Number(cursorRaw) || 0 : 0;
 		let swept = 0;
 		progress("sweep", `sweep from offset ${offset}`);
 		while (
 			hydrated < hydrateBudget &&
 			Date.now() <= deadline &&
-			swept < all.length
+			swept < sweepList.length
 		) {
-			const cast = all[offset % listLen] as Cast;
+			const hash = sweepList[offset % listLen] as string;
 			offset = (offset + 1) % listLen;
 			swept += 1;
+			const cast = feedByHash.get(hash) ?? (await archivedCast(hash, fid, ctx));
+			if (!cast) continue; // index entry without an object — nothing to hydrate
 			hydrated += 1;
-			progress("sweep", `sweep ${swept}/${all.length}`);
+			progress("sweep", `sweep ${swept}/${sweepList.length}`);
 			try {
 				await processQueuedCast(cast, true, ctx);
 			} catch (error) {
 				failures += 1;
-				progress("sweep", `failed: ${cast.hash.slice(0, 10)}`);
+				progress("sweep", `failed: ${hash.slice(0, 10)}`);
 				console.error(
-					`tick: sweep failed for ${cast.hash}:`,
+					`tick: sweep failed for ${hash}:`,
 					error instanceof Error ? error.message : error,
 				);
 			}

@@ -64,7 +64,7 @@ Everything runs through `package.json` scripts:
 | `bun run web:dev` | `wrangler dev` for the web worker |
 | `bun run web:deploy` | Deploy the web worker |
 | `bun run archiver:deploy` | Deploy the archiver worker (`bun:sqlite` aliased to a build stub) |
-| `bun run test` | Hermetic test suite (15 files). Plain `bun test` (no args) ALSO runs a live-API integration test — prefer the script |
+| `bun run test` | Hermetic test suite (23 files). Plain `bun test` (no args) ALSO runs a live-API integration test — prefer the script |
 
 Production wiring (server crontab):
 
@@ -73,7 +73,9 @@ Production wiring (server crontab):
 5 3 * * *    find <repo>/logs -name "*.log" -mtime +14 -delete
 # hourly marker set (script self-cds; absolute paths so the line needs no cd)
 17 * * * *   mkdir -p <repo>/logs && <repo>/scripts/cron-set-run-request.sh >> <repo>/logs/set-run-request.log 2>&1
-# every-minute poller — the actual executor; flock = single writer
+# every-minute poller — the actual executor; flock between poller invocations.
+# Each run also takes the bucket's meta/lock (src/lib/runLock.ts) — the same lock
+# the archiver worker's POST /runs takes — so two executors can never write at once.
 * * * * *    cd <repo> && mkdir -p logs && flock -n logs/doit.lock ~/.bun/bin/bun scripts/poll-run-request.ts >> logs/poll-requests.log 2>&1
 ```
 
@@ -133,7 +135,14 @@ See `PLAN.md` for the design and hard invariants. Safety before any delete: the
 candidate must be live, not liked by you (likes are the keep mechanism — the like-set
 refresh is always full, never incremental: an unlike is the delete signal), not younger
 than the public age policy (fid-scoped settings row > global row > `PURGE_MIN_AGE_DAYS`
-env > 7 days), and backed up on disk with a passing cryptographic gate. Tombstones are
+env > 7 days, read from the same settings objects `GET /api/policy` serves), and backed
+up on disk with a passing cryptographic gate. A run's order is fixed: candidates →
+preflight → **back up + gate the batch** → signer doctor + auto-checkpoint (which
+therefore covers every backup the run creates) → resume rules → deletes. A delete left
+pending by a crashed run (tombstone written, cast still live) is re-submitted through
+the same gate / policy / like checks as a fresh one, and only after the preconditions.
+A cast is recorded as gone upstream only when two independent sources agree.
+Dry-run (the default) writes no tombstones and releases none. Tombstones are
 written before submit; interrupted runs resolve via resume rules on the next run, and
 `doIt` self-heals purged casts from `backups/`.
 
@@ -151,8 +160,9 @@ Knobs: `PURGE_MIN_AGE_DAYS`, `PURGE_MAX_BATCH` (50), `PURGE_DELAY_MS` (1000),
 - There is no cache to clear: `casts/*`, `out/*`, and `meta/index.json` are
   content-addressed/idempotent, and a fresh run re-tags + re-renders (skip-if-rendered
   makes that cheap). There are no delete paths for archived objects.
-- Stuck "running" badge on the landing page: the archiver lock takes over after 30
-  minutes (crashed-run recovery).
+- Stuck "running" badge on the landing page: a run whose progress has been silent
+  for 10 minutes is shown as **stale**; the run lock (`meta/lock`, shared by the
+  poller and the archiver worker) frees a crashed run after 30 minutes.
 
 ## Development
 

@@ -17,9 +17,20 @@ import { installFacilitatorFetch } from "./facilitator-fetch";
 import { statsFromIndex } from "./page";
 import { spamThresholdFromQuery } from "./spam-threshold";
 import { timelineHtml } from "./timeline";
-import { getGate } from "./x402";
+import { getGate, type Gate } from "./x402";
 
 const app = new Hono<{ Bindings: Env }>();
+
+/**
+ * One decoded path segment of a /browse URL: only the characters the archive
+ * itself puts in usernames and filenames (Farcaster usernames, plus the
+ * `fid:<n>` / `_users_` placeholder directories and `YYYYMMDD-HHMMSS-<hash>.md`
+ * files). No separators, no `%` (nothing left to decode), and `.`/`..` are
+ * refused — so the object key built from it is exactly what was validated.
+ */
+const SAFE_SEGMENT = /^[A-Za-z0-9_.:-]+$/;
+const browseSegment = (raw: string): string | undefined =>
+	SAFE_SEGMENT.test(raw) && raw !== "." && raw !== ".." ? raw : undefined;
 
 const PREVIEW_LENGTH = 60;
 const TIMELINE_LIMIT = 20;
@@ -92,10 +103,11 @@ app.post("/doIt", async (c) => {
 
 /** GET /runs/status — proxy to the archiver worker, which owns run state
  *  (lock + progress + cursor). Unwraps `progress` for the landing page's
- *  flat contract; the lock-aware `running` flag wins over the progress
- *  object's own — a crashed tick leaves a stale flag behind, the lock
- *  expires. The landing page polls this every 3 s, so failures degrade
- *  silently to idle rather than spamming the error log. */
+ *  flat contract; the archiver's `running` — a fresh lock OR fresh progress
+ *  — wins over the progress object's own flag, so a crashed run can't leave
+ *  the badge stuck on "running" (the lock expires, stale progress ages out).
+ *  The landing page polls this every 3 s, so failures degrade silently to
+ *  idle rather than spamming the error log. */
 app.get("/runs/status", async (c) => {
 	const idle = { running: false, phase: "idle" };
 	try {
@@ -105,10 +117,15 @@ app.get("/runs/status", async (c) => {
 		if (!upstream.ok) return c.json(idle);
 		const data = (await upstream.json()) as {
 			running?: boolean;
+			stale?: boolean;
 			progress?: Record<string, unknown>;
 		};
 		const progress = data.progress ?? idle;
-		return c.json({ ...progress, running: data.running === true });
+		return c.json({
+			...progress,
+			running: data.running === true,
+			stale: data.stale === true,
+		});
 	} catch {
 		return c.json(idle);
 	}
@@ -142,7 +159,8 @@ app.get("/browse/", (c) => browseRoot(c));
 
 /** GET /browse/<user>/ — the user's rendered files, newest first. */
 app.get("/browse/:username/", async (c) => {
-	const username = c.req.param("username");
+	const username = browseSegment(c.req.param("username"));
+	if (!username) return notFoundHtml();
 	const files = await listUserFiles(getStore(c.env), username);
 	if (files.length === 0) return notFoundHtml();
 	return browseUserHtml(username, files);
@@ -151,51 +169,68 @@ app.get("/browse/:username/", async (c) => {
 /** GET /browse/<user>/<file> — full page, or preview when paywalled. */
 app.get("/browse/:username/:filename", async (c) => {
 	const env = c.env;
-	const username = decodeURIComponent(c.req.param("username"));
-	const filename = decodeURIComponent(c.req.param("filename"));
-	if (!filename.endsWith(".md")) return notFoundHtml();
+	// Hono decodes path params exactly once; take that value and validate
+	// it. The handler used to decode again (`%252F` → `/`) and interpolate
+	// the result straight into an object key, where HTTP path normalization
+	// turns `x/../gated` into `gated`: the paywall compared one identity and
+	// the fetch used another, serving gated files without payment.
+	const username = browseSegment(c.req.param("username"));
+	const filename = browseSegment(c.req.param("filename"));
+	if (!username || !filename || !filename.endsWith(".md")) return notFoundHtml();
 
 	const store = getStore(env);
 	const obj = await store.get(`out/${username}/${filename}`);
 	if (!obj) return notFoundHtml();
 	const markdown = new TextDecoder().decode(obj.body);
 
-	const gate = await getGate(env);
-	const gatedUser = gate?.username ?? gatedUsername(env);
-	const isGated = gate !== undefined && username === gatedUser;
+	// The gate decision is a plain comparison on the validated username.
+	const isGated = username === gatedUsername(env);
+	if (!isGated) return browseFileHtml(markdown, username, filename);
+
 	const wantsPay = c.req.query("pay") === "1";
 	const paymentHeader =
 		c.req.header("payment-signature") ??
 		c.req.header("x-payment") ??
 		c.req.header("x-payment-signature");
 
+	// Only now is the paywall needed — an ungated file never waits on it.
+	let gate: Gate;
+	try {
+		gate = await getGate(env);
+	} catch (error) {
+		// Can't build the paywall (facilitator unreachable at cold start).
+		// Fail closed: a visitor gets exactly what an unpaid one gets.
+		console.error(
+			"[x402] gate unavailable:",
+			error instanceof Error ? error.message : error,
+		);
+		return wantsPay || paymentHeader
+			? c.text("payment verification unavailable — try again", 503)
+			: browsePreviewHtml(markdown, username, filename, PREVIEW_LENGTH);
+	}
+
 	// allowlist fast path: verify the payer and serve free
-	if (gate && paymentHeader && gate.allowlist.size > 0) {
+	if (paymentHeader && gate.allowlist.size > 0) {
 		const payer = await gate.verifyPayer(c);
 		if (payer && gate.allowlist.has(payer.toLowerCase())) {
 			return browseFileHtml(markdown, username, filename);
 		}
 	}
 
-	if (isGated && (wantsPay || paymentHeader)) {
-		if (paymentHeader && !env.X402_API_KEY) {
+	if (wantsPay || paymentHeader) {
+		if (!env.X402_API_KEY) {
 			console.error(
 				"[x402] payment present but X402_API_KEY unset — facilitator verify will 401",
 			);
 		}
-		if (gate) {
-			const gateResult = await gate.gate(c, () =>
-				browseFileHtml(markdown, username, filename),
-			);
-			if (gateResult instanceof Response) return gateResult;
-		}
+		const gateResult = await gate.gate(c, () =>
+			browseFileHtml(markdown, username, filename),
+		);
+		if (gateResult instanceof Response) return gateResult;
 		return notFoundHtml();
 	}
 
-	if (isGated) {
-		return browsePreviewHtml(markdown, username, filename, PREVIEW_LENGTH);
-	}
-	return browseFileHtml(markdown, username, filename);
+	return browsePreviewHtml(markdown, username, filename, PREVIEW_LENGTH);
 });
 
 // informational: resolve a cast hash to its rendered filename

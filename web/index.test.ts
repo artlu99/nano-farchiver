@@ -194,6 +194,36 @@ describe("web routes (bucket-backed)", () => {
 		expect((await request("/browse/nobody/")).status).toBe(404);
 	});
 
+	test("/browse refuses path segments that aren't plain names — no key traversal, no paywall bypass", async () => {
+		const gated = "20260101-000000-decentaa.md";
+		const secret = `gated ${"body ".repeat(20)} SECRET-TAIL-MARKER`;
+		await putJSON(store, `out/decent-artlu/${gated}`, secret);
+
+		// baseline: the gated user only ever gets a truncated preview
+		const gatedPreview = await request(`/browse/decent-artlu/${gated}`);
+		expect(gatedPreview.status).toBe(200);
+		expect(await gatedPreview.text()).not.toContain("SECRET-TAIL-MARKER");
+
+		// every traversal shape is refused before any lookup
+		const attempts = [
+			`/browse/x%2F..%2Fdecent-artlu/${gated}`, // username segment
+			`/browse/..%2Fdecent-artlu/${gated}`,
+			`/browse/decent-artlu/x%2F..%2F..%2Fdecent-artlu%2F${gated}`, // filename segment
+			`/browse/artlu/..%2Fdecent-artlu%2F${gated}`,
+			`/browse/%2E%2E%2Fdecent-artlu/${gated}`,
+			`/browse/..%2F%2E%2E%2Fdecent-artlu/${gated}`,
+		];
+		for (const path of attempts) {
+			const res = await request(path);
+			expect(res.status).toBe(404);
+			expect(await res.text()).not.toContain("SECRET-TAIL-MARKER");
+		}
+		// …and the plain ungated path still works
+		expect(
+			(await request(`/browse/artlu/${encodeURIComponent(FILENAME_A)}`)).status,
+		).toBe(200);
+	});
+
 	test("POST /doIt forwards to the ARCHIVER binding (202)", async () => {
 		const res = await app.request("/doIt", { method: "POST" }, env);
 		expect(res.status).toBe(202);

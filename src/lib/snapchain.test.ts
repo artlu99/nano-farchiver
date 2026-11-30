@@ -1,5 +1,30 @@
-import { describe, expect, test } from "bun:test";
-import { traverse } from "./snapchain";
+import { afterEach, describe, expect, test } from "bun:test";
+
+// Bun loads every test file into one process and the job tests mock
+// "./snapchain" for their own purposes; the query-string import loads the
+// REAL module regardless. (Widened to `string` so TypeScript doesn't try
+// to resolve the query suffix.)
+const realSpecifier: string = "./snapchain?real=1";
+const { snapCastById, traverse } = (await import(realSpecifier)) as typeof import("./snapchain");
+
+const realFetch = globalThis.fetch;
+
+type Step = number | { body: unknown };
+/** Scripted gateway responses: a number is an HTTP status, an object a 200 JSON body. */
+const serveGateway = (script: Step[]): { calls: () => number } => {
+	let calls = 0;
+	globalThis.fetch = (async () => {
+		const step = script[Math.min(calls, script.length - 1)] as Step;
+		calls += 1;
+		if (typeof step === "number") return new Response("", { status: step });
+		return Response.json(step.body);
+	}) as unknown as typeof fetch;
+	return { calls: () => calls };
+};
+
+afterEach(() => {
+	globalThis.fetch = realFetch;
+});
 
 type Node = { fid: number | undefined; hash: string };
 
@@ -61,5 +86,36 @@ describe("traverse", () => {
 			return [];
 		});
 		expect(queried).toEqual([0]);
+	});
+});
+
+describe("snapCastById — absence must be consistent", () => {
+	const message = { data: { fid: 1, timestamp: 1 }, hash: "0xabc", signature: "", signer: "" };
+
+	test("a 404 that clears on retry is a lagging replica, not absence", async () => {
+		const gateway = serveGateway([404, { body: message }]);
+		expect((await snapCastById(1, "0xabc")) as unknown).toEqual(message);
+		expect(gateway.calls()).toBe(2);
+	});
+
+	test("three consecutive 404s confirm the cast is gone", async () => {
+		const gateway = serveGateway([404]);
+		expect(await snapCastById(1, "0xabc")).toBeNull();
+		expect(gateway.calls()).toBe(3);
+	});
+
+	test("400 is terminal — a malformed request won't heal on retry", async () => {
+		const gateway = serveGateway([400]);
+		expect(await snapCastById(1, "0xabc")).toBeNull();
+		expect(gateway.calls()).toBe(1);
+	});
+
+	test("a 5xx or a network failure throws — never proof of deletion", async () => {
+		serveGateway([503]);
+		await expect(snapCastById(1, "0xabc")).rejects.toThrow();
+		globalThis.fetch = (async () => {
+			throw new Error("ECONNRESET");
+		}) as unknown as typeof fetch;
+		await expect(snapCastById(1, "0xabc")).rejects.toThrow("ECONNRESET");
 	});
 });
