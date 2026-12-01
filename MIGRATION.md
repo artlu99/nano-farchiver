@@ -95,7 +95,7 @@ out/<username>/<file>.md      backups/…                meta/index.json   meta/
 | `/`, `/static/*`, `/llms.txt`, `/react/*` | Static Assets (`static/` + built `react/`, tailwind built pre-deploy) |
 | `/browse/*` | index + `ListObjectsV2` for listings; object GET + `marked` for files; **x402 gate on the one username** (`X402_USERNAME`), preview/free logic unchanged |
 | `/timeline` | index (sorted by ts, tombstone-filtered, textfilters from `config/textfilters.jsonl`, previews from index — no per-row GETs) |
-| `/api/cast/:hash` | index lookup → `casts/<hash>.json` GET |
+| `/api/cast/:hash` | index lookup → `out/<username>/<file>.md` GET, answered as `{markdown, filename}`. The gated user's casts go through the same x402 gate as their `/browse` page (unpaid → 402, never cacheable) — closed 2026-12-01; until then the route served them to anyone holding a hash |
 | `/status`, `/api/archive/stats`, `/api/policy` | index + `settings/` objects (same response shapes/ETags as today) |
 | `/health`, `/uptime` | unchanged |
 | `POST /doIt` | **proxied** via the `ARCHIVER` service binding → `POST /runs/request` on the archiver worker (sets the run-request marker; 202; 502 if the archiver worker is unreachable) |
@@ -111,10 +111,12 @@ public pages back to static-asset speed:
 
 - **Isolate index cache**: `meta/index.json` cached per isolate, revalidated by
   ETag — steady state pays no index GET.
-- **Edge cache** (Cache API, TTL ≤ 5 min) on public, identical-for-everyone
-  responses: `/browse` HTML, `/timeline`, `/api/cast/:hash`, `/api/archive/stats`,
-  `/static/*`. First visitor per region pays the R2 round trip; the rest are colo
-  hits. Freshness ≤ 5 min vs incremental runs every ~15 min — acceptable.
+- **Edge cache** — planned (Cache API, TTL ≤ 5 min on public, identical-for-everyone
+  responses), NOT implemented: nothing in `web/` uses `caches.default`. What exists
+  today is only what the `Cache-Control` headers ask of browsers and intermediaries:
+  `/browse` HTML `public, max-age=300`, `/timeline` `no-store` (it is
+  parameter-dependent), a non-gated `/api/cast/:hash` and `/api/archive/stats` no
+  header at all. `/static/*` is Static Assets.
 - **Never cached**: x402-gated/preview paths, `/status` (private ETag semantics),
   `/health`, `/uptime`.
 - Static Assets hold only deploy-time content (UI, styles, `llms.txt`) — archive
@@ -405,8 +407,11 @@ additive.
 3. **`traverse` unboundedness** on big threads (`MAX_SIZE` 1000) — bounded per tick
    by the hydrate budget; frontier continuation is carried in the cursor object if
    ever needed (start without it).
-4. **Timeline lag** — index may lag truth by one commit; acceptable (`/api/cast/:hash`
-   reads truth). `preview` in the index keeps timeline free of object GETs.
+4. **Timeline lag** — index may lag truth by one commit; accepted. `/api/cast/:hash`
+   does not close the gap: it resolves the hash through the same index (cached 60 s
+   per isolate) and then reads the rendered `out/<username>/<file>.md`, so a cast not
+   yet in the index is a 404 there too. `preview` in the index keeps timeline free
+   of object GETs.
 5. **Fid registry writes are admin ops** — `manage-fids.ts` (CLI) first; an
    authenticated `POST /fids/:fid` is a later addition (deliberately not part of
    the unauthenticated surface).

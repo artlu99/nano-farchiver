@@ -22,7 +22,9 @@ One S3-compatible bucket (`nano-farchiver`) is the contract between three pieces
 - **Web worker** (`web/`, read-only, live at
   [farchiver-web.artlu.workers.dev](https://farchiver-web.artlu.workers.dev)) —
   `/browse`, `/timeline`, `/api/*` served straight from the bucket; x402 paywall on the
-  one gated username; `POST /doIt` asks the archiver worker (service binding) to set the
+  one gated username (its `/browse` pages and its casts on `/api/cast/:hash`; `/timeline`
+  shows the first 60 characters of its casts). Not gated: the quoted text another author's
+  cast embeds when it quotes one of its casts (up to 200 characters) — by choice; `POST /doIt` asks the archiver worker (service binding) to set the
   run-request marker.
 - **Archiver worker** (`archiver/`) — the pipeline sliced into a bounded tick behind a
   bucket lock: `POST /runs`, the marker endpoint `POST /runs/request`, live progress at
@@ -127,10 +129,10 @@ bun run test                       # hermetic tests
 |---|---|
 | `GET /health` | `{ "status": "ok" }` |
 | `GET /uptime` | Seconds since isolate start |
-| `GET /timeline` | Index-derived timeline; `?spamaway=0` disables the textfilter, `?spam=N` sets the Quilcast threshold (0–100%) |
+| `GET /timeline` | Index-derived timeline; `?spamaway=0` disables the textfilter, `?spam=N` sets the Quilcast threshold (0–100%). The gated user's casts are cut to 60 characters of their text (the unpaid `/browse` preview is capped at 60 too, measured on the rendered file, so it can show less of a cast that opens with mentions) |
 | `GET /runs/status` | Run progress, proxied to the archiver worker (feeds the landing page's live run section) |
 | `GET /status[?fid=]` | Outstanding/completed counts (ETag'd) |
-| `GET /api/cast/:hash` | Rendered markdown + filename for a cast |
+| `GET /api/cast/:hash` | Rendered markdown + filename for a cast (`{markdown, filename}`). The gated user's casts are paywalled exactly like their `/browse` pages: unpaid → 402 with the payment requirements, no free preview |
 | `GET /api/archive/stats` | Archive stats incl. casts/month histogram |
 | `GET /api/policy` | Public purge policy — `{ "min_age_days", "source" }` |
 | `GET /api/hash/:hash/filename` | Resolve a cast hash to its rendered file |

@@ -12,6 +12,18 @@ export interface TimelineOptions {
 	spamThreshold?: number;
 	/** DI: score fetcher for tests (defaults to global fetch). */
 	scoreFetcher?: ScoreFetcher;
+	/**
+	 * The paywalled account. Its casts are sold on /browse, where an unpaid
+	 * visitor gets at most `gatedPreviewLength` characters, so this page
+	 * shows at most that number of their text — in the cast's own row and in
+	 * the reply-hint of any reply to it. The number is measured on
+	 * different things: here on the cast's plain text, on /browse on the
+	 * rendered file (where a mention is `[@name](../_users_/name.md)`), so
+	 * for a cast that opens with mentions /browse shows less. Unset, or
+	 * without a length: none of their text.
+	 */
+	gatedUsername?: string;
+	gatedPreviewLength?: number;
 }
 
 const escapeRegExp = (s: string): string =>
@@ -86,6 +98,16 @@ export const timelineHtml = async (
 	const visible = window.slice(0, limit);
 	const usernameOf = (fid: number): string =>
 		index.users[String(fid)]?.username ?? `fid:${fid}`;
+	// How much of a cast's text is shown. Everyone gets `previewLength`; the
+	// paywalled account the preview length /browse caps its unpaid preview
+	// at (this page used to show 80 characters of their casts to all).
+	const shown = (fid: number, preview: string): string =>
+		snippet(
+			preview,
+			usernameOf(fid) === options.gatedUsername
+				? (options.gatedPreviewLength ?? 0)
+				: previewLength,
+		);
 
 	let body = `<div class="breadcrumb"><a href="/browse">out</a> / <span>timeline</span></div>`;
 	body += `<h1>Timeline</h1>`;
@@ -193,7 +215,7 @@ export const timelineHtml = async (
 			const forkHref = `https://forkcaster.xyz/${encodeURIComponent(username)}/${row.hash}`;
 			body += `<article class="cast-row">`;
 			body += `<div class="cast-meta"><a href="${escapeHtml(href)}">@${escapeHtml(username)}</a> · <code><a href="${escapeHtml(forkHref)}" target="_blank" rel="noopener noreferrer">${escapeHtml(row.hash.slice(0, 10))}</a></code></div>`;
-			body += `<div class="cast-snippet">${escapeHtml(snippet(row.preview, previewLength))}</div>`;
+			body += `<div class="cast-snippet">${escapeHtml(shown(row.fid, row.preview))}</div>`;
 
 			if (row.parentHash) {
 				const parent = index.casts[row.parentHash];
@@ -204,7 +226,7 @@ export const timelineHtml = async (
 						new Date(parent[1]),
 					);
 					const parentHref = `/browse/${encodeURIComponent(parentUsername)}/${encodeURIComponent(parentBasename)}`;
-					body += `<p class="reply-hint">↳ reply to <a href="${escapeHtml(parentHref)}">@${escapeHtml(parentUsername)}</a> — ${escapeHtml(snippet(parent[5], previewLength))}</p>`;
+					body += `<p class="reply-hint">↳ reply to <a href="${escapeHtml(parentHref)}">@${escapeHtml(parentUsername)}</a> — ${escapeHtml(shown(parent[0], parent[5]))}</p>`;
 				} else {
 					body += `<p class="reply-hint">↳ reply (parent unavailable)</p>`;
 				}

@@ -1,6 +1,6 @@
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
 import { hash2filename, normalizeHash } from "../src/lib/helpers";
-import { archiveStats, castByHash, policy, status } from "./api";
+import { archiveStats, castFile, castFileJson, policy, status } from "./api";
 import {
 	browseFileHtml,
 	browsePreviewHtml,
@@ -58,6 +58,10 @@ app.get("/timeline", async (c) => {
 			spamaway,
 			textfilters,
 			spamThreshold: spamThresholdFromQuery(c.req.query("spam")),
+			// the paywalled account's casts are cut to the preview length here
+			// too, as /browse's unpaid preview is
+			gatedUsername: gatedUsername(c.env),
+			gatedPreviewLength: PREVIEW_LENGTH,
 		});
 	} catch (error) {
 		console.error("timeline error:", error);
@@ -65,7 +69,29 @@ app.get("/timeline", async (c) => {
 	}
 });
 
-app.get("/api/cast/:hash", (c) => castByHash(c.env, c.req.param("hash")));
+/**
+ * GET /api/cast/:hash — {markdown, filename} of a cast's rendered file: the
+ * same file, for the same visitor, that its /browse page serves. The gated
+ * account's casts are sold here exactly as there (this route used to hand
+ * them to anyone holding a hash — no gate and no cache policy — which the
+ * public timeline supplies, in its links); every other cast's is open, as
+ * its /browse page is. A cast of the gated account's is one visitor's
+ * answer or another's, so it is never cacheable.
+ */
+app.get("/api/cast/:hash", async (c) => {
+	const file = await castFile(c.env, c.req.param("hash"));
+	if (file instanceof Response) return file;
+	if (file.username !== gatedUsername(c.env)) {
+		return castFileJson(c.env, file);
+	}
+	// Read before the gate, exactly as /browse reads its file: the paid
+	// answer is built once, and no answer the gate gives an unpaid visitor
+	// is derived from it. (The gate takes the Response itself, not a promise
+	// of one.)
+	const paid = await castFileJson(c.env, file, GATED_PAGE_CACHE);
+	if (paid.status === 404) return paid;
+	return gatedAnswer(c, () => paid);
+});
 
 app.get("/status", (c) => status(c.env, c.req.query("fid")));
 
@@ -168,6 +194,75 @@ app.get("/browse/:username/", async (c) => {
 	return browseUserHtml(username, files);
 });
 
+const paymentHeaderOf = (c: Context<{ Bindings: Env }>): string | undefined =>
+	c.req.header("payment-signature") ??
+	c.req.header("x-payment") ??
+	c.req.header("x-payment-signature");
+
+/**
+ * The gated answer to one request for a file behind the paywall — a /browse
+ * page or the /api/cast JSON of it. The allowlist first (verified payer,
+ * served free, nothing settled), then the x402 middleware, whose answer is
+ * taken as is: the file once the payment is settled, the 402 paywall, or
+ * the 402 of a payment that verified but did not settle. A request that
+ * offers no payment gets `preview()` when the caller has a free answer to
+ * give, and otherwise the middleware's 402. When the paywall cannot be
+ * built or errors, nothing is served: a visitor who offered payment is
+ * told to retry, and one who did not gets the free answer if there is one.
+ */
+const gatedAnswer = async (
+	c: Context<{ Bindings: Env }>,
+	onPaid: () => Response,
+	preview?: () => Response,
+): Promise<Response> => {
+	const env = c.env;
+	const wantsPay = c.req.query("pay") === "1";
+	const paymentHeader = paymentHeaderOf(c);
+	const unavailable = (): Response =>
+		c.text("payment verification unavailable — try again", 503);
+
+	// Only now is the paywall needed — an ungated file never waits on it.
+	let gate: Gate;
+	try {
+		gate = await getGate(env);
+	} catch (error) {
+		// Can't build the paywall (facilitator unreachable at cold start).
+		// Fail closed: a visitor gets exactly what an unpaid one gets. A
+		// request that offered payment is told to retry — never answered
+		// with the free view, as if it had not.
+		console.error(
+			"[x402] gate unavailable:",
+			error instanceof Error ? error.message : error,
+		);
+		return wantsPay || paymentHeader
+			? unavailable()
+			: (preview?.() ?? unavailable());
+	}
+
+	// allowlist fast path: verify the payer and serve free
+	if (paymentHeader && gate.allowlist.size > 0) {
+		const payer = await gate.verifyPayer(c);
+		if (payer && gate.allowlist.has(payer.toLowerCase())) return onPaid();
+	}
+
+	if (preview && !wantsPay && !paymentHeader) return preview();
+
+	if (paymentHeader && !env.X402_API_KEY) {
+		console.error(
+			"[x402] payment present but X402_API_KEY unset — facilitator verify will 401",
+		);
+	}
+	try {
+		return await gate.gate(c, onPaid);
+	} catch (error) {
+		console.error(
+			"[x402] gate error:",
+			error instanceof Error ? error.message : error,
+		);
+		return c.text("payment verification unavailable — try again", 503);
+	}
+};
+
 /** GET /browse/<user>/<file> — full page, or preview when paywalled. */
 app.get("/browse/:username/:filename", async (c) => {
 	const env = c.env;
@@ -192,69 +287,17 @@ app.get("/browse/:username/:filename", async (c) => {
 	// a page this request paid for): never cacheable.
 	const gatedPage = GATED_PAGE_CACHE;
 
-	const wantsPay = c.req.query("pay") === "1";
-	const paymentHeader =
-		c.req.header("payment-signature") ??
-		c.req.header("x-payment") ??
-		c.req.header("x-payment-signature");
-
-	// Only now is the paywall needed — an ungated file never waits on it.
-	let gate: Gate;
-	try {
-		gate = await getGate(env);
-	} catch (error) {
-		// Can't build the paywall (facilitator unreachable at cold start).
-		// Fail closed: a visitor gets exactly what an unpaid one gets.
-		console.error(
-			"[x402] gate unavailable:",
-			error instanceof Error ? error.message : error,
-		);
-		return wantsPay || paymentHeader
-			? c.text("payment verification unavailable — try again", 503)
-			: browsePreviewHtml(
-					markdown,
-					username,
-					filename,
-					PREVIEW_LENGTH,
-					gatedPage,
-				);
-	}
-
-	// allowlist fast path: verify the payer and serve free
-	if (paymentHeader && gate.allowlist.size > 0) {
-		const payer = await gate.verifyPayer(c);
-		if (payer && gate.allowlist.has(payer.toLowerCase())) {
-			return browseFileHtml(markdown, username, filename, gatedPage);
-		}
-	}
-
-	if (wantsPay || paymentHeader) {
-		if (!env.X402_API_KEY) {
-			console.error(
-				"[x402] payment present but X402_API_KEY unset — facilitator verify will 401",
-			);
-		}
-		// The gate's answer is the response: the page (settled), the paywall
-		// (402), or the 402 of a payment that verified but did not settle.
-		try {
-			return await gate.gate(c, () =>
-				browseFileHtml(markdown, username, filename, gatedPage),
-			);
-		} catch (error) {
-			console.error(
-				"[x402] gate error:",
-				error instanceof Error ? error.message : error,
-			);
-			return c.text("payment verification unavailable — try again", 503);
-		}
-	}
-
-	return browsePreviewHtml(
-		markdown,
-		username,
-		filename,
-		PREVIEW_LENGTH,
-		gatedPage,
+	return gatedAnswer(
+		c,
+		() => browseFileHtml(markdown, username, filename, gatedPage),
+		() =>
+			browsePreviewHtml(
+				markdown,
+				username,
+				filename,
+				PREVIEW_LENGTH,
+				gatedPage,
+			),
 	);
 });
 

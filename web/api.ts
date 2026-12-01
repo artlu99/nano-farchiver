@@ -12,11 +12,22 @@ import type { Env } from "./env";
 import { archiverFid, getStore } from "./env";
 import { type ArchiveStats, statsFromIndex } from "./page";
 
-/** GET /api/cast/:hash — {markdown, filename} of the rendered file. */
-export const castByHash = async (
+/** A cast's rendered file, as the index places it. */
+export interface CastFile {
+	username: string;
+	filename: string;
+}
+
+/**
+ * GET /api/cast/:hash, step one: WHERE the rendered file is. Only the index
+ * is read — nothing of the cast itself — so the route can tell the author
+ * (and so, whether the file is paywalled) before anything is fetched. An
+ * unknown hash is answered here, with the one answer it gets whoever asks.
+ */
+export const castFile = async (
 	env: Env,
 	rawHash: string,
-): Promise<Response> => {
+): Promise<CastFile | Response> => {
 	const index = await getIndex(env);
 	const hash = normalizeHash(rawHash);
 	const entry = index.casts[hash];
@@ -24,18 +35,29 @@ export const castByHash = async (
 		return Response.json({ error: "cast not found" }, { status: 404 });
 	}
 	const username = index.users[String(entry[0])]?.username ?? `fid:${entry[0]}`;
-	const filename = hash2filename(hash, new Date(entry[1]));
-	const obj = await getStore(env).get(outKey(username, filename));
+	return {
+		username,
+		filename: hash2filename(hash, new Date(entry[1])),
+	};
+};
+
+/** Step two: the file, as {markdown, filename}. */
+export const castFileJson = async (
+	env: Env,
+	file: CastFile,
+	cacheControl?: string,
+): Promise<Response> => {
+	const obj = await getStore(env).get(outKey(file.username, file.filename));
 	if (!obj) {
 		return Response.json(
 			{ error: "markdown file not found in bucket" },
 			{ status: 404 },
 		);
 	}
-	return Response.json({
-		markdown: bytesToText(obj.body),
-		filename,
-	});
+	return Response.json(
+		{ markdown: bytesToText(obj.body), filename: file.filename },
+		cacheControl ? { headers: { "Cache-Control": cacheControl } } : undefined,
+	);
 };
 
 /** GET /status — {outstanding, completed} from the index (+ optional ?fid=). */

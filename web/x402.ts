@@ -147,17 +147,22 @@ const buildGate = async (env: Env): Promise<Gate> => {
 	await x402Server.initialize();
 	console.log("[x402] facilitator kinds loaded");
 
+	const accepts = {
+		scheme: "exact",
+		price: PRICE,
+		network: NETWORK,
+		payTo: PAY_TO_ADDRESS,
+		maxTimeoutSeconds,
+	} as const;
 	const x402HttpServer = new x402HTTPResourceServer(x402Server, {
+		// The same file, sold twice: /browse/<gated user>/<file> is the page
+		// and /api/cast/<hash> the by-hash JSON of it. The API route only
+		// brings the gated account's casts here, so one entry covers both.
 		[`GET /browse/${username}/*`]: {
-			accepts: {
-				scheme: "exact",
-				price: PRICE,
-				network: NETWORK,
-				payTo: PAY_TO_ADDRESS,
-				maxTimeoutSeconds,
-			},
+			accepts,
 			description: "Read archived cast",
 		},
+		"GET /api/cast/*": { accepts, description: "Read archived cast" },
 	});
 
 	const paywallConfig: PaywallConfig = {
