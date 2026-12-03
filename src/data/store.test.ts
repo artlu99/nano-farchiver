@@ -18,11 +18,13 @@ import { castsLoop } from "../jobs/write";
 import { hash2filename, normalizeHash } from "../lib/helpers";
 import {
 	castKey,
+	commitIndex,
 	deletedKey,
 	emptyIndex,
 	getJSON,
 	listAllKeys,
 	loadIndex,
+	loadSearchIndex,
 	saveIndex,
 	userKey,
 } from "../store/indexModel";
@@ -482,5 +484,93 @@ describe("replaceCast (store backend)", () => {
 		// a replay of the same call changes nothing
 		await ctx.data.replaceCast({ ...parent, text: "the real cast" });
 		expect(await ctx.data.countReplies(fid, parent.hash)).toBe(1);
+	});
+});
+
+describe("syncSearchIndex (store-backed)", () => {
+	const loadTexts = async () => (await loadSearchIndex(store))?.file.texts;
+
+	test("adds the full text of tagged casts — past the 200-char preview", async () => {
+		const long = "word ".repeat(80); // 400 characters
+		const a = makeCast({ text: long });
+		const b = makeCast({ text: "short body" });
+		await tagCasts([a, b], ctx);
+		expect(await ctx.data.syncSearchIndex()).toEqual({
+			fetched: 2,
+			skipped: 0,
+		});
+		const texts = await loadTexts();
+		expect(texts?.[normalizeHash(a.hash)]).toBe(long);
+		expect(texts?.[normalizeHash(b.hash)]).toBe("short body");
+	});
+
+	test("is idempotent: the second sync fetches nothing", async () => {
+		await tagCasts([makeCast()], ctx);
+		await ctx.data.syncSearchIndex();
+		expect(await ctx.data.syncSearchIndex()).toEqual({
+			fetched: 0,
+			skipped: 0,
+		});
+	});
+
+	test("never adds a tombstoned cast, and never removes one either", async () => {
+		const a = makeCast();
+		const b = makeCast();
+		await tagCasts([a, b], ctx);
+		await ctx.data.syncSearchIndex();
+		// b is purged after being indexed: the map keeps its text (additive
+		// only — the reader filters tombstones against the live index)
+		await markCastsDeleted([b.hash], "test", Date.now(), ctx);
+		expect(await ctx.data.syncSearchIndex()).toEqual({
+			fetched: 0,
+			skipped: 0,
+		});
+		const texts = await loadTexts();
+		expect(texts?.[normalizeHash(a.hash)]).toBe("hello");
+		expect(texts?.[normalizeHash(b.hash)]).toBe("hello");
+
+		// one tombstoned before its first sync is never added at all
+		const c = makeCast();
+		await markCastsDeleted([c.hash], "test", Date.now(), ctx);
+		await tagCasts([c], ctx);
+		await ctx.data.syncSearchIndex();
+		expect((await loadTexts())?.[normalizeHash(c.hash)]).toBeUndefined();
+	});
+
+	test("cap bounds the fetch, and progress is forward", async () => {
+		// makeHash sequences its hashes, so hash order is insertion order
+		const casts = [
+			makeCast({ text: "one" }),
+			makeCast({ text: "two" }),
+			makeCast({ text: "three" }),
+		];
+		await tagCasts(casts, ctx);
+		expect(await ctx.data.syncSearchIndex({ cap: 2 })).toEqual({
+			fetched: 2,
+			skipped: 1,
+		});
+		let texts = await loadTexts();
+		expect(texts?.[normalizeHash(casts[0]?.hash)]).toBe("one");
+		expect(texts?.[normalizeHash(casts[1]?.hash)]).toBe("two");
+		expect(texts?.[normalizeHash(casts[2]?.hash)]).toBeUndefined();
+		// the remainder lands on a later sync
+		expect(await ctx.data.syncSearchIndex({ cap: 2 })).toEqual({
+			fetched: 1,
+			skipped: 0,
+		});
+		texts = await loadTexts();
+		expect(texts?.[normalizeHash(casts[2]?.hash)]).toBe("three");
+	});
+
+	test("an index entry without an object is skipped without failing", async () => {
+		const hash = makeHash();
+		await commitIndex(store, (draft) => {
+			draft.casts[hash] = [7, 0, null, null, 0, "preview"];
+		});
+		expect(await ctx.data.syncSearchIndex()).toEqual({
+			fetched: 0,
+			skipped: 0,
+		});
+		expect(await loadSearchIndex(store)).toBeNull();
 	});
 });

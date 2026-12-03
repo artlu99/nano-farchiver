@@ -31,6 +31,8 @@ export const backupCheckpointKey = "backups/CHECKPOINT.json";
 export const textfiltersKey = "config/textfilters.jsonl";
 export const runStatusKey = "meta/run-status.json";
 export const runRequestKey = "meta/run-request";
+/** hash (0x-form, same keys as `index.casts`) → full cast text. */
+export const searchIndexKey = "meta/search.json";
 
 /** Last-writer-wins progress object for the landing page's live run section
  *  (no If-Match). */
@@ -198,6 +200,69 @@ export const commitIndex = async (
 	throw new Error(`commitIndex: lost the write race ${attempts} time(s)`, {
 		cause: lastError,
 	});
+};
+
+// ---------------------------------------------------------------------------
+// Full-text search map — meta/search.json, the web worker's ?q corpus.
+// Additive by design (syncSearchIndex only inserts), so the reader filters
+// tombstones against the live index instead of anyone writing removals.
+// ---------------------------------------------------------------------------
+
+export interface SearchIndexFile {
+	version: 1;
+	texts: Record<string, string>;
+}
+
+export const emptySearchIndexFile = (): SearchIndexFile => ({
+	version: 1,
+	texts: {},
+});
+
+export interface LoadedSearchIndex {
+	file: SearchIndexFile;
+	etag?: string;
+}
+
+export const loadSearchIndex = async (
+	store: ArchiveStore,
+): Promise<LoadedSearchIndex | null> => {
+	const obj = await store.get(searchIndexKey);
+	if (!obj) return null;
+	return {
+		file: JSON.parse(bytesToText(obj.body)) as SearchIndexFile,
+		etag: obj.etag,
+	};
+};
+
+/**
+ * Read-mutate-write the search map with retry on lost races — same If-Match
+ * pattern as commitIndex, minus the updatedAt stamp (nothing reads it).
+ */
+export const commitSearchIndex = async (
+	store: ArchiveStore,
+	mutate: (draft: SearchIndexFile) => void,
+	attempts = 3,
+): Promise<void> => {
+	let lastError: unknown;
+	for (let attempt = 0; attempt < attempts; attempt++) {
+		const loaded = await loadSearchIndex(store);
+		const draft = loaded?.file ?? emptySearchIndexFile();
+		mutate(draft);
+		try {
+			await putJSON(store, searchIndexKey, draft, saveOptions(loaded?.etag));
+			return;
+		} catch (error) {
+			if (error instanceof PreconditionFailedError) {
+				lastError = error;
+				continue;
+			}
+			throw error;
+		}
+	}
+	throw new Error(
+		`commitSearchIndex: lost the write race ${attempts} time(s)`,
+		{ cause: lastError },
+	);
 };
 
 /** Fully drain a prefix (follows continuation tokens; providers cap at 1000). */

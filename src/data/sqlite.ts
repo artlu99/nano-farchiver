@@ -342,6 +342,12 @@ WHERE NOT EXISTS (SELECT 1 FROM casts c WHERE c.hash = cast_quotes.quoted_hash)
 	async flushCommits(): Promise<void> {
 		// no-op
 	}
+
+	async syncSearchIndex(): Promise<{ fetched: number; skipped: number }> {
+		// no-op: meta/search.json is a bucket artifact only the store backend
+		// maintains — local runs don't feed the web worker
+		return { fetched: 0, skipped: 0 };
+	}
 }
 
 const splitForms = (hash: string): [string, string] => {

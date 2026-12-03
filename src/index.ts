@@ -68,6 +68,17 @@ export const doIt = async (
 				onLine?.(`doIt: rendered ${relPath}`),
 			),
 		);
+		onLine?.("doIt: search index");
+		// Failure-soft: a search map that lags a run is the feature's own
+		// eventually-consistent contract — never a failed archive run.
+		try {
+			await timeAsync("searchIndex", () => ctx.data.syncSearchIndex());
+		} catch (error) {
+			console.error(
+				"doIt: search index sync failed (self-heals next run):",
+				error instanceof Error ? error.message : error,
+			);
+		}
 		console.log(`\ntimers:\n${timerReport()}`);
 	} catch (error) {
 		// Kept, not rethrown: the flush in the `finally` runs first, and what

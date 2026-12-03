@@ -11,7 +11,12 @@ import {
 	releaseRunLock,
 	runLockState,
 } from "./lib/runLock";
-import { getJSON, INDEX_KEY, runStatusKey } from "./store/indexModel";
+import {
+	getJSON,
+	INDEX_KEY,
+	runStatusKey,
+	searchIndexKey,
+} from "./store/indexModel";
 import { MemoryStore } from "./store/memory";
 import type { PutOptions, PutResult } from "./store/types";
 
@@ -172,5 +177,31 @@ describe("doIt — what a failed closing index flush throws", () => {
 		const rejected = await rejectionOf(doIt(3319217, ctx));
 
 		expect(rejected?.error).toBe(runError);
+	});
+});
+
+describe("doIt and the search map", () => {
+	test("a failed search-index sync does not fail the run", async () => {
+		const store = new MemoryStore();
+		const plainGet = store.get.bind(store);
+		store.get = async (key: string) => {
+			if (key === searchIndexKey) throw new Error("bucket down");
+			return plainGet(key);
+		};
+		const quietError = spyOn(console, "error").mockImplementation(() => {});
+		const quietLog = spyOn(console, "log").mockImplementation(() => {});
+		let exitCode: number;
+		try {
+			exitCode = await doItCli({ store });
+		} finally {
+			quietError.mockRestore();
+			quietLog.mockRestore();
+		}
+		expect(exitCode).toBe(0);
+		// the run still lands its terminal status — the sync failure is
+		// logged, never fatal
+		expect(await getJSON<ManualRunProgress>(store, runStatusKey)).toMatchObject(
+			{ running: false, lastLine: "doIt: done" },
+		);
 	});
 });

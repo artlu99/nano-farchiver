@@ -6,11 +6,13 @@ import {
 	type CastIndexEntry,
 	castKey,
 	commitIndex,
+	commitSearchIndex,
 	deletedKey,
 	emptyIndex,
 	getJSON,
 	listAllKeys,
 	loadIndex,
+	loadSearchIndex,
 	previewOf,
 	putJSON,
 	type RenderedEntryRef,
@@ -497,6 +499,50 @@ export class StoreArchiveData implements ArchiveData {
 				draft.rendered[username] = files;
 			}
 		});
+	}
+
+	async syncSearchIndex(options?: {
+		cap?: number;
+	}): Promise<{ fetched: number; skipped: number }> {
+		// The deferred-aware index: a run's own tags count as present, so a
+		// run's new casts are searchable by the same run's sync.
+		const index = await this.readIndex();
+		const texts = (await loadSearchIndex(this.store))?.file.texts ?? {};
+		const missing = Object.keys(index.casts)
+			.filter(
+				(hash) =>
+					texts[hash] === undefined && index.deleted[hash] === undefined,
+			)
+			.sort();
+		if (missing.length === 0) return { fetched: 0, skipped: 0 };
+
+		const cap = options?.cap;
+		const target = cap === undefined ? missing : missing.slice(0, cap);
+		const skipped = missing.length - target.length;
+
+		// Hash-ordered forward progress: a capped sync leaves the same
+		// lowest-hashed window for the next run — a deterministic order,
+		// though not age order (lexicographic, not timestamp).
+		const fetched: [hash: string, text: string][] = [];
+		await mapWithConcurrency(target, PUT_CONCURRENCY, async (hash) => {
+			const cast = await getJSON<Cast>(this.store, castKey(hash));
+			// An index entry without an object is abnormal (nothing repairs
+			// that here); absent text stays absent and is re-attempted.
+			if (cast !== null) fetched.push([hash, cast.text ?? ""]);
+		});
+		if (fetched.length === 0) return { fetched: 0, skipped };
+
+		await commitSearchIndex(this.store, (draft) => {
+			for (const [hash, text] of fetched) {
+				if (draft.texts[hash] === undefined) draft.texts[hash] = text;
+			}
+		});
+		if (skipped > 0) {
+			console.log(
+				`search index: ${fetched.length} text(s) added, ${skipped} left for the next run`,
+			);
+		}
+		return { fetched: fetched.length, skipped };
 	}
 }
 

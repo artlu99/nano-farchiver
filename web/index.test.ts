@@ -4,6 +4,7 @@ import {
 	beforeEach,
 	describe,
 	expect,
+	spyOn,
 	test,
 } from "bun:test";
 import { x402Client } from "@x402/core/client";
@@ -16,7 +17,7 @@ import {
 import { verifyTypedData } from "viem";
 import { mnemonicToAccount } from "viem/accounts";
 import type { ArchiveIndex } from "../src/store/indexModel";
-import { loadIndex, putJSON } from "../src/store/indexModel";
+import { loadIndex, putJSON, searchIndexKey } from "../src/store/indexModel";
 import { MemoryStore } from "../src/store/memory";
 import type { Env } from "./env";
 import { setStore } from "./env";
@@ -973,6 +974,67 @@ describe("who the paywall is for, and how long a free view is", () => {
 		} finally {
 			console.error = error;
 			facilitator.restore();
+		}
+	});
+});
+
+describe("timeline search (?q)", () => {
+	// The gated account's cast, plus full text only the search map carries:
+	// everything past DEFAULT-MARKER-TAIL exists nowhere an unpaid visitor
+	// can read.
+	beforeAll(async () => {
+		await putJSON(store, searchIndexKey, {
+			version: 1,
+			texts: {
+				[HASH_DEFAULT]:
+					`${"0123456789".repeat(6)} ${"x".repeat(19)} DEFAULT-MARKER-TAIL PAYWALL-SECRET-CONTINUATION`,
+			},
+		});
+	});
+
+	test("an unreadable search map degrades to preview matching, not a failed page", async () => {
+		const plainGet = store.get.bind(store);
+		store.get = async (key: string) => {
+			if (key === searchIndexKey) throw new Error("bucket down");
+			return plainGet(key);
+		};
+		const quiet = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const res = await request("/timeline?q=paywall-secret-continuation");
+			expect(res.status).toBe(200);
+			// the secret lives only in the map — previews alone match nothing
+			expect(await res.text()).toContain("0 results");
+		} finally {
+			store.get = plainGet;
+			quiet.mockRestore();
+		}
+	});
+
+	test("?q matches the map's full text; the gated result shows its public preview and a marker, never the matched text", async () => {
+		const html = await (
+			await request("/timeline?q=paywall-secret-continuation")
+		).text();
+		expect(html).toContain("1 result");
+		// the same 60 characters the feed already shows everyone
+		expect(html).toContain(`${"0123456789".repeat(6)}…`);
+		expect(html).toContain("full text matched");
+		// not the matched text, not anything past the public preview
+		expect(html).not.toContain("PAYWALL-SECRET-CONTINUATION");
+		expect(html).not.toContain("DEFAULT-MARKER-TAIL");
+	});
+
+	test("feed requests never fetch the search map", async () => {
+		let mapGets = 0;
+		const plainGet = store.get.bind(store);
+		store.get = async (key: string) => {
+			if (key === searchIndexKey) mapGets += 1;
+			return plainGet(key);
+		};
+		try {
+			await request("/timeline");
+			expect(mapGets).toBe(0);
+		} finally {
+			store.get = plainGet;
 		}
 	});
 });

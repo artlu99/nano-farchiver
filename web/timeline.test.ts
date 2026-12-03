@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { hash2filename } from "../src/lib/helpers";
 import type { ArchiveIndex } from "../src/store/indexModel";
 import { resetSpamScoreCache, type ScoreFetcher } from "./spam-scores";
 import { spamThresholdFromQuery } from "./spam-threshold";
@@ -170,5 +171,147 @@ describe("timeline spam-score slider", () => {
 		});
 		const html = await res.text();
 		expect(html).toContain("definitely spam cast words");
+	});
+});
+
+describe("timeline search (?q)", () => {
+	// Same fixture shape as the paywalled-account block: the paywalled cast
+	// (100 characters), an open one, a reply TO the paywalled cast, and one
+	// whose full text is far past its 200-character indexed preview — only
+	// the search map's entry can match it past there.
+	const GATED_HEAD = "GATED-HEAD";
+	const gatedText = `${GATED_HEAD} ${"g".repeat(51)} GATED-ONLY-TAIL ${"g".repeat(20)}`;
+	const openText = `OPEN-HEAD ${"o".repeat(53)} OPEN-TAIL ${"o".repeat(20)}`;
+	const HP = "0xaaa1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+	const HG = "0xbbb2bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+	const HR = "0xccc3cccccccccccccccccccccccccccccccccccc";
+	const HZ = "0xddd4dddddddddddddddddddddddddddddddddddd";
+	const searchIndex: ArchiveIndex = {
+		version: 1,
+		updatedAt: T0,
+		casts: {
+			[HR]: [7, T0 + 3_000, HG, 1, 0, "a reply to the gated cast"],
+			[HG]: [1, T0 + 2_000, null, null, 0, gatedText],
+			[HZ]: [7, T0 + 1_000, null, null, 0, "z".repeat(200)],
+			[HP]: [7, T0, null, null, 0, openText],
+		},
+		deleted: {},
+		quotes: {},
+		users: {
+			"1": { username: "gated" },
+			"7": { username: "opener" },
+		},
+		fids: {},
+		rendered: {},
+	};
+	const render = async (
+		q: string,
+		limit = 20,
+		searchTexts?: Record<string, string>,
+	) =>
+		(
+			await timelineHtml(searchIndex, {
+				limit,
+				previewLength: 80,
+				spamaway: false,
+				textfilters: [],
+				gatedUsername: "gated",
+				gatedPreviewLength: 60,
+				q,
+				searchTexts,
+			})
+		).text();
+
+	test("a paywalled cast is findable by gated text beyond its preview — the result shows only the public preview", async () => {
+		// The map carries the full text; SECRET-GATED-TAIL exists nowhere an
+		// unpaid visitor can read. Lowercase query: matching is
+		// case-insensitive.
+		const html = await render("secret-gated-tail", 20, {
+			[HG]: `${gatedText} SECRET-GATED-TAIL`,
+		});
+		expect(html).toContain("1 result");
+		// the preview shown is exactly what the feed already shows everyone:
+		// the first 60 characters, then the ellipsis
+		expect(html).toContain(`${gatedText.slice(0, 60)}…`);
+		// plus the marker that more than the preview matched
+		expect(html).toContain("full text matched");
+		// and not one character past it — in the map's casing or lowercased
+		// (the query echo only ever contains "secret-gated-tail", so the
+		// lowercase full string has teeth here)
+		expect(html).not.toContain("SECRET-GATED-TAIL");
+		expect(html).not.toContain("GATED-ONLY-TAIL");
+		expect(html).not.toContain("gated-only-tail");
+		// the row still links to the page that sells the cast
+		const basename = hash2filename(HG, new Date(T0 + 2_000));
+		expect(html).toContain(
+			`href="/browse/gated/${encodeURIComponent(basename)}"`,
+		);
+		// search mode: no spam controls, no pref-sync script
+		expect(html).not.toContain("nano-farchiver:timeline:spamaway");
+		expect(html).not.toContain("spamaway-toggle");
+	});
+
+	test("an open cast is findable by full text past its indexed preview", async () => {
+		// the needle sits at character 201+; the map is the only place it exists
+		const html = await render("secret-qq-fin", 20, {
+			[HZ]: `${"z".repeat(200)} SECRET-QQ-FIN`,
+		});
+		expect(html).toContain("1 result");
+		expect(html).toContain(`${"z".repeat(80)}…`);
+		// an open row gets no paywall marker
+		expect(html).not.toContain("full text matched");
+		expect(html).not.toContain("SECRET-QQ-FIN");
+	});
+
+	test("an open cast shows its usual public snippet (preview fallback when the map lacks the hash)", async () => {
+		const html = await render("OPEN-TAIL", 20, { [HG]: gatedText });
+		expect(html).toContain(`${openText.slice(0, 80)}…`);
+	});
+
+	test("a matching reply quotes its paywalled parent's public preview", async () => {
+		const html = await render("a reply to the gated");
+		expect(html).toContain("a reply to the gated cast");
+		expect(html).toContain("reply to");
+		// the parent's 60-character cut — what the feed already shows — and
+		// nothing past it
+		expect(html).toContain(`${gatedText.slice(0, 60)}…`);
+		expect(html).not.toContain("GATED-ONLY-TAIL");
+	});
+
+	test("every whitespace-separated term must match", async () => {
+		const html = await render("reply cast");
+		expect(html).toContain("a reply to the gated cast");
+		expect(html).not.toContain("OPEN-HEAD");
+	});
+
+	test("no matches: 0 results, page still renders", async () => {
+		const html = await render("qqqq-nothing");
+		expect(html).toContain("0 results");
+		expect(html).toContain('name="q"');
+	});
+
+	test("whitespace-only query: the feed, not a search", async () => {
+		const html = await render("   ");
+		expect(html).toContain("latest casts");
+		// feed-mode controls (and their script) are back
+		expect(html).toContain("nano-farchiver:timeline:spamaway");
+	});
+
+	test("the query is echoed escaped", async () => {
+		const html = await render('"><script>alert(1)</script>');
+		expect(html).not.toContain("<script>alert");
+		expect(html).toContain("&lt;script&gt;alert(1)");
+	});
+
+	test("matches cap at the limit, newest first, with the count stated", async () => {
+		// "a" hits all three casts with an 'a' in their preview; the z-cast
+		// matches nothing
+		const html = await render("a", 2);
+		expect(html).toContain("3 results");
+		expect(html).toContain("(showing the newest 2)");
+		// newest first: the reply and the paywalled cast, not the older ones
+		expect(html).toContain("a reply to the gated cast");
+		expect(html).toContain("full text matched");
+		expect(html).not.toContain("OPEN-HEAD");
 	});
 });

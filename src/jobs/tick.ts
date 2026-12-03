@@ -61,6 +61,7 @@ export type TickPhase =
 	| "sweep"
 	| "drain"
 	| "render"
+	| "search"
 	| "idle";
 
 export interface TickProgress {
@@ -267,6 +268,29 @@ export const runTick = async (
 		);
 		renders = renderResult.written;
 		scanned = renderResult.scanned;
+
+		// The full-text search map, bounded like every tick phase: a backfill
+		// that doesn't fit continues next tick, and a failed sync is logged —
+		// never a tick failure (the map self-heals on a later run).
+		if (Date.now() <= deadline) {
+			progress("search", "syncing search text");
+			try {
+				const sync = await ctx.data.syncSearchIndex({ cap: 200 });
+				if (sync.fetched > 0 || sync.skipped > 0) {
+					progress(
+						"search",
+						`search text: ${sync.fetched} added${
+							sync.skipped > 0 ? `, ${sync.skipped} next tick` : ""
+						}`,
+					);
+				}
+			} catch (error) {
+				console.error(
+					"tick: search index sync failed (self-heals next tick):",
+					error instanceof Error ? error.message : error,
+				);
+			}
+		}
 	} catch (error) {
 		// Kept, not rethrown: the closing writes in the `finally` run first,
 		// and what the tick ends with is decided once they have — below.

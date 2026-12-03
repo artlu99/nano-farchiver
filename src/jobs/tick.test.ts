@@ -11,6 +11,7 @@ import {
 	getJSON,
 	INDEX_KEY,
 	loadIndex,
+	loadSearchIndex,
 	runStatusKey,
 	settingKey,
 } from "../store/indexModel";
@@ -501,5 +502,24 @@ describe("runTick — how a tick ends when its closing writes fail", () => {
 			expect.stringContaining("sweep cursor not persisted"),
 			"S3 PUT settings/tick_cursor:3319217.json: HTTP 503",
 		]);
+	});
+});
+
+describe("runTick and the search map", () => {
+	test("the tick's sync adds tagged casts' full text to meta/search.json", async () => {
+		const cast = makeCast({ text: "a searchable body" });
+		feedCasts = [cast];
+		const events: TickProgress[] = [];
+		await runTick(3319217, ctx, {
+			hydrateBudget: 1,
+			tickMs: 60_000,
+			onProgress: (p) => events.push(p),
+		});
+		expect(
+			(await loadSearchIndex(store))?.file.texts[normalizeHash(cast.hash)],
+		).toBe("a searchable body");
+		// the phase ran, and the tick still ended idle
+		expect(events.map((e) => e.phase)).toContain("search");
+		expect(events.at(-1)?.phase).toBe("idle");
 	});
 });

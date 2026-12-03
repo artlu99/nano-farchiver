@@ -11,7 +11,7 @@ import {
 	listUsernames,
 	notFoundHtml,
 } from "./browse";
-import { getIndex, getTextfilters } from "./data";
+import { getIndex, getSearchTexts, getTextfilters } from "./data";
 import type { Env } from "./env";
 import { archiverFid, gatedUsername, getStore } from "./env";
 import { installFacilitatorFetch } from "./facilitator-fetch";
@@ -52,12 +52,29 @@ app.get("/timeline", async (c) => {
 		const index = await getIndex(c.env);
 		const spamaway = c.req.query("spamaway") !== "0";
 		const textfilters = await getTextfilters(getStore(c.env));
+		// The full-text search map rides along only for actual searches —
+		// feed requests never fetch it. A map that can't be read degrades
+		// to preview-only matching rather than failing the page.
+		const q = c.req.query("q");
+		let searchTexts: Record<string, string> | undefined;
+		if (q?.trim()) {
+			try {
+				searchTexts = await getSearchTexts(c.env);
+			} catch (error) {
+				console.error(
+					"search texts unavailable — matching previews only:",
+					error instanceof Error ? error.message : error,
+				);
+			}
+		}
 		return timelineHtml(index, {
 			limit: TIMELINE_LIMIT,
 			previewLength: TIMELINE_PREVIEW_LENGTH,
 			spamaway,
 			textfilters,
 			spamThreshold: spamThresholdFromQuery(c.req.query("spam")),
+			q,
+			searchTexts,
 			// the paywalled account's casts are cut to the preview length here
 			// too, as /browse's unpaid preview is
 			gatedUsername: gatedUsername(c.env),

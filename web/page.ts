@@ -62,6 +62,11 @@ h2.day{margin:2rem 0 .75rem;padding-top:1rem;border-top:1px solid var(--border);
 .timeline-slider{display:inline-flex;align-items:center;gap:.5rem;font-size:.9rem;color:var(--fg)}
 .timeline-slider input[type="range"]{width:9rem;touch-action:pan-y;-webkit-user-select:none;user-select:none}
 .timeline-slider .value{min-width:2.2rem;text-align:right;font-variant-numeric:tabular-nums}
+.timeline-search{display:inline-flex;align-items:center;gap:.4rem}
+.timeline-search input[type="search"]{padding:.3rem .5rem;border:1px solid var(--border);border-radius:4px;background:var(--surface);color:var(--fg)}
+.timeline-search button{padding:.3rem .7rem;border:none;border-radius:4px;background:var(--btn-bg);color:var(--btn-fg);cursor:pointer}
+.timeline-search button:hover{background:var(--btn-hover)}
+.gated-match{color:var(--muted);font-style:italic}
 </style>
 </head>
 <body>

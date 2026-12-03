@@ -24,6 +24,21 @@ export interface TimelineOptions {
 	 */
 	gatedUsername?: string;
 	gatedPreviewLength?: number;
+	/**
+	 * ?q — a query with non-whitespace characters (it is trimmed) renders
+	 * search results instead of the latest-casts feed. Matching runs over
+	 * `searchTexts` — the full text the writer syncs into meta/search.json —
+	 * falling back to the indexed preview for any hash the map doesn't
+	 * have yet (the map is eventually consistent). The paywalled account's
+	 * full text participates, so their casts are findable; the results
+	 * themselves show the same preview the feed shows everyone, plus a
+	 * marker on paywalled rows that the full text matched. Search ignores
+	 * spamaway and the spam-score filter: a lookup must not hide its own
+	 * matches.
+	 */
+	q?: string;
+	/** Full text per hash (meta/search.json). Absent hash → preview match. */
+	searchTexts?: Record<string, string>;
 }
 
 const escapeRegExp = (s: string): string =>
@@ -58,6 +73,17 @@ export const timelineHtml = async (
 	} = options;
 	const rx = spamaway ? spamRegex(options.textfilters) : null;
 
+	// Search mode: every whitespace-separated term must appear (plain,
+	// case-insensitive substring) in the cast's full text — the search map's
+	// entry where one exists, else the indexed preview.
+	const query = (options.q ?? "").trim();
+	const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+	const searchMode = terms.length > 0;
+	const matchesQuery = (hash: string, preview: string): boolean => {
+		const hay = (options.searchTexts?.[hash] ?? preview).toLowerCase();
+		return terms.every((t) => hay.includes(t));
+	};
+
 	const rows = Object.entries(index.casts)
 		.map(([hash, entry]) => ({
 			hash,
@@ -67,16 +93,18 @@ export const timelineHtml = async (
 			preview: entry[5],
 		}))
 		.filter((row) => index.deleted[row.hash] === undefined)
+		.filter((row) => (searchMode ? matchesQuery(row.hash, row.preview) : true))
 		.filter((row) => {
-			if (!rx) return true;
+			if (!rx || searchMode) return true;
 			return !rx.test(row.preview);
 		})
 		.sort((a, b) => b.ts - a.ts);
 
 	// Score filtering (Quilcast) applies to the prefetch window only — one
-	// batched lookup, ≤ 100 hashes; null/unscored casts stay visible.
-	let window = rows.slice(0, limit * 2);
-	if (spamThreshold > 0 && window.length > 0) {
+	// batched lookup, ≤ 100 hashes; null/unscored casts stay visible. Search
+	// results skip it entirely: no score fetch, no matches hidden.
+	let window = searchMode ? rows : rows.slice(0, limit * 2);
+	if (!searchMode && spamThreshold > 0 && window.length > 0) {
 		const hiddenHashes = new Set<string>();
 		const scores = await getSpamScores(
 			window.map((row) => row.hash),
@@ -96,6 +124,7 @@ export const timelineHtml = async (
 	}
 
 	const visible = window.slice(0, limit);
+	const totalMatches = searchMode ? rows.length : 0;
 	const usernameOf = (fid: number): string =>
 		index.users[String(fid)]?.username ?? `fid:${fid}`;
 	// How much of a cast's text is shown. Everyone gets `previewLength`; the
@@ -111,8 +140,14 @@ export const timelineHtml = async (
 
 	let body = `<div class="breadcrumb"><a href="/browse">out</a> / <span>timeline</span></div>`;
 	body += `<h1>Timeline</h1>`;
-	body += `<div class="timeline-controls"><label class="timeline-toggle" for="spamaway-toggle"><input type="checkbox" id="spamaway-toggle" autocomplete="off"> <span>spamaway</span></label><label class="timeline-slider" for="spam-threshold">spam &ge; <span id="spam-threshold-value">${spamThreshold}</span>%</label><input type="range" id="spam-threshold" min="0" max="100" step="5" value="${spamThreshold}" autocomplete="off"></div>`;
-	body += `<p>Showing ${visible.length} latest casts</p>`;
+	// The search box is plain form-GET — it submits ?q and the server
+	// re-renders, exactly how the spam controls already work. An empty
+	// submit (?q=) lands back on the feed, which is the "clear".
+	const searchForm = `<form class="timeline-search" role="search" method="get" action="/timeline"><input type="search" name="q" value="${escapeHtml(query)}" placeholder="search casts" aria-label="Search casts" autocomplete="off"><button type="submit">search</button></form>`;
+	body += `<div class="timeline-controls">${searchForm}${searchMode ? "" : `<label class="timeline-toggle" for="spamaway-toggle"><input type="checkbox" id="spamaway-toggle" autocomplete="off"> <span>spamaway</span></label><label class="timeline-slider" for="spam-threshold">spam &ge; <span id="spam-threshold-value">${spamThreshold}</span>%</label><input type="range" id="spam-threshold" min="0" max="100" step="5" value="${spamThreshold}" autocomplete="off">`}</div>`;
+	body += searchMode
+		? `<p>“${escapeHtml(query)}” — ${totalMatches} result${totalMatches === 1 ? "" : "s"}${totalMatches > visible.length ? ` (showing the newest ${visible.length})` : ""}</p>`
+		: `<p>Showing ${visible.length} latest casts</p>`;
 
 	const days = new Map<string, typeof visible>();
 	for (const row of visible) {
@@ -215,7 +250,18 @@ export const timelineHtml = async (
 			const forkHref = `https://forkcaster.xyz/${encodeURIComponent(username)}/${row.hash}`;
 			body += `<article class="cast-row">`;
 			body += `<div class="cast-meta"><a href="${escapeHtml(href)}">@${escapeHtml(username)}</a> · <code><a href="${escapeHtml(forkHref)}" target="_blank" rel="noopener noreferrer">${escapeHtml(row.hash.slice(0, 10))}</a></code></div>`;
-			body += `<div class="cast-snippet">${escapeHtml(shown(row.fid, row.preview))}</div>`;
+			// A result shows the same preview the feed shows everyone — for
+			// the paywalled account the 60 characters an unpaid visitor may
+			// read. The match itself may have hit text past that preview
+			// (the map carries the full text), so a paywalled row is marked
+			// to say more than the preview shows matched; the row's link is
+			// where the paywall sells the rest.
+			const gatedRow = username === options.gatedUsername;
+			let textHtml = escapeHtml(shown(row.fid, row.preview));
+			if (searchMode && gatedRow) {
+				textHtml += ` <span class="gated-match">🔒 full text matched</span>`;
+			}
+			body += `<div class="cast-snippet">${textHtml}</div>`;
 
 			if (row.parentHash) {
 				const parent = index.casts[row.parentHash];
@@ -235,11 +281,13 @@ export const timelineHtml = async (
 		}
 	}
 
-	body += `<script>${controlsScript}</script>`;
+	// The spam controls' pref-sync script is a feed-mode concern; a search
+	// page must not redirect itself.
+	if (!searchMode) body += `<script>${controlsScript}</script>`;
 
 	return renderPage({
 		title: "Timeline",
 		bodyHtml: body,
-		cacheControl: "no-store", // parameter-dependent page (?spam, ?spamaway)
+		cacheControl: "no-store", // parameter-dependent page (?spam, ?spamaway, ?q)
 	});
 };

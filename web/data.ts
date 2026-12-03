@@ -1,7 +1,10 @@
 import {
 	type ArchiveIndex,
 	emptyIndex,
+	getJSON,
 	loadIndex,
+	type SearchIndexFile,
+	searchIndexKey,
 	textfiltersKey,
 } from "../src/store/indexModel";
 import { type ArchiveStore, bytesToText } from "../src/store/types";
@@ -31,6 +34,38 @@ export const getIndex = async (env: Env): Promise<ArchiveIndex> => {
 		}
 	})();
 	return inflight;
+};
+
+/**
+ * meta/search.json — the full-text search map (hash → text) the writer's
+ * per-run sync maintains. Same per-isolate TTL pattern as the index, and
+ * fetched only by search routes: feed pages never load it. Eventually
+ * consistent by design — up to one run behind the archive.
+ */
+let textsCache: { texts: Record<string, string>; at: number } | null = null;
+let textsInflight: Promise<Record<string, string>> | null = null;
+
+export const getSearchTexts = async (
+	env: Env,
+): Promise<Record<string, string>> => {
+	if (textsCache && Date.now() - textsCache.at < INDEX_TTL_MS) {
+		return textsCache.texts;
+	}
+	if (textsInflight) return textsInflight;
+	textsInflight = (async () => {
+		try {
+			const file = await getJSON<SearchIndexFile>(
+				getStore(env),
+				searchIndexKey,
+			);
+			const texts = file?.texts ?? {};
+			textsCache = { texts, at: Date.now() };
+			return texts;
+		} finally {
+			textsInflight = null;
+		}
+	})();
+	return textsInflight;
 };
 
 /**

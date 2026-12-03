@@ -118,4 +118,20 @@ export interface ArchiveData {
 	listRendered(): Promise<RenderedIndex>;
 	/** Batch-update render state after writes (store backend: one index commit). */
 	markRendered(entries: RenderedEntryRef[]): Promise<void>;
+
+	// --- full-text search map (meta/search.json; store backend) ---
+	/**
+	 * Incrementally sync the search text map the web worker's `?q` search
+	 * matches over: fetch `casts/*.json` for index entries the map lacks
+	 * (hash-ordered, at most `cap`), add their text as one conditional PUT.
+	 * Additive only — the reader filters tombstones against the live index,
+	 * so removals are never written. Eventually consistent: a capped,
+	 * failed or skipped sync just delays when a cast becomes searchable;
+	 * the next run re-syncs the same hashes. Callers log failures — a
+	 * search map that lags a run must never fail an archive run.
+	 * SQLite backend: no-op (local runs don't feed the web worker).
+	 */
+	syncSearchIndex(options?: {
+		cap?: number;
+	}): Promise<{ fetched: number; skipped: number }>;
 }
